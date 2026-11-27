@@ -1,6 +1,54 @@
-import type { MoveAnalysis } from "@/hooks/useGameAnalysis";
+import type { MoveAnalysis, PhaseAccuracySummary } from "@/hooks/useGameAnalysis";
 import type { PositionEvaluationSnapshot } from "@/lib/reviewReporter";
 import type { StoredMoveAnnotation } from "@/types";
+
+function countNonKingNonPawnPieces(fen: string): number {
+  const boardPart = fen.split(" ")[0] ?? "";
+  return boardPart.replace(/[^a-zA-Z]/g, "").replace(/[kKpP]/g, "").length;
+}
+
+export function computePhaseAccuracy(
+  analyses: MoveAnalysis[],
+  positions?: string[]
+): PhaseAccuracySummary {
+  const buckets = {
+    opening: { wSum: 0, wN: 0, bSum: 0, bN: 0 },
+    middlegame: { wSum: 0, wN: 0, bSum: 0, bN: 0 },
+    endgame: { wSum: 0, wN: 0, bSum: 0, bN: 0 },
+  };
+
+  for (let i = 0; i < analyses.length; i++) {
+    const a = analyses[i];
+    const moveNumber = Math.ceil(a.ply / 2);
+    const fen = positions && positions[a.ply - 1] ? positions[a.ply - 1] : null;
+    const minorsAndMajors = fen ? countNonKingNonPawnPieces(fen) : null;
+
+    const phase: "opening" | "middlegame" | "endgame" =
+      moveNumber <= 12
+        ? "opening"
+        : minorsAndMajors !== null && minorsAndMajors <= 6
+          ? "endgame"
+          : "middlegame";
+
+    const b = buckets[phase];
+    if (a.turn === "w") {
+      b.wSum += a.accuracy;
+      b.wN++;
+    } else {
+      b.bSum += a.accuracy;
+      b.bN++;
+    }
+  }
+
+  const avg = (sum: number, n: number) =>
+    n > 0 ? Math.round((sum / n) * 10) / 10 : null;
+
+  return {
+    opening: { white: avg(buckets.opening.wSum, buckets.opening.wN), black: avg(buckets.opening.bSum, buckets.opening.bN) },
+    middlegame: { white: avg(buckets.middlegame.wSum, buckets.middlegame.wN), black: avg(buckets.middlegame.bSum, buckets.middlegame.bN) },
+    endgame: { white: avg(buckets.endgame.wSum, buckets.endgame.wN), black: avg(buckets.endgame.bSum, buckets.endgame.bN) },
+  };
+}
 
 export function hydrateSnapshotsFromAnnotations(
   positions: string[],

@@ -7,24 +7,28 @@ import {
   computeNextFsrsState,
   previewFsrsIntervals,
 } from "@/lib/fsrs";
+import {
+  buildRepertoireLineDrillsFromNodes,
+  evaluateOpeningHabit,
+  normalizeFen4,
+} from "@/lib/repertoireDrills";
 import type {
   ExplorerResponse,
   FsrsRatingChoice,
   GameResult,
+  HabitWarning,
   InsightsData,
   OpeningLeak,
   OpeningMistakeItem,
   PuzzlePhase,
   Repertoire,
+  RepertoireLineDrill,
   RepertoireNode,
   RepertoireTrainCard,
+  TimeControlCategory,
 } from "@/types";
 
 export type RepertoireTrainMode = "due" | "new" | "weak" | "all";
-
-function normalizeFen4(fen: string): string {
-  return fen.split(" ").slice(0, 4).join(" ");
-}
 
 function mapRepertoireNode(row: Record<string, unknown>, withPreviews = true): RepertoireNode {
   const fsrsFields = {
@@ -438,6 +442,73 @@ export async function listRepertoireTrainCards(params: {
   });
 }
 
+export async function listRepertoireLineDrills(params: {
+  userId: string;
+  repertoireId?: string;
+  mode?: RepertoireTrainMode;
+  limit?: number;
+  shuffle?: boolean;
+}): Promise<RepertoireLineDrill[]> {
+  await ensureSchema();
+  const pool = getPool();
+  const mode = params.mode ?? "due";
+  const limit = Math.max(1, Math.min(30, params.limit ?? 15));
+
+  const repValues: Array<string> = [params.userId];
+  const repWhere = params.repertoireId
+    ? (() => {
+        repValues.push(params.repertoireId);
+        return `AND r.id = $${repValues.length}`;
+      })()
+    : "";
+
+  const { rows: reps } = await pool.query(
+    `SELECT id, name, color FROM repertoires r WHERE r.user_id = $1 ${repWhere} ORDER BY updated_at DESC`,
+    repValues
+  );
+  if (reps.length === 0) return [];
+
+  const repIds = reps.map((r) => String(r.id));
+  const { rows: nodeRows } = await pool.query(
+    `SELECT * FROM repertoire_nodes WHERE user_id = $1 AND repertoire_id = ANY($2::uuid[]) ORDER BY ply ASC`,
+    [params.userId, repIds]
+  );
+
+  const drills: RepertoireLineDrill[] = [];
+
+  for (const rep of reps) {
+    const repId = String(rep.id);
+    const repName = String(rep.name);
+    const repColor: "white" | "black" = rep.color === "black" ? "black" : "white";
+    const repNodes = nodeRows
+      .filter((r) => String(r.repertoire_id) === repId)
+      .map((r) => mapRepertoireNode(r as Record<string, unknown>, true));
+
+    if (repNodes.length === 0) continue;
+
+    drills.push(
+      ...buildRepertoireLineDrillsFromNodes({
+        repertoire: { id: repId, name: repName, color: repColor },
+        nodes: repNodes,
+        mode,
+        nowMs: Date.now(),
+        shuffle: params.shuffle,
+      })
+    );
+  }
+
+  if (params.shuffle) {
+    for (let i = drills.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [drills[i], drills[j]] = [drills[j], drills[i]];
+    }
+  } else {
+    drills.sort((a, b) => b.due_user_moves - a.due_user_moves || a.steps.length - b.steps.length);
+  }
+
+  return drills.slice(0, limit);
+}
+
 export async function applyRepertoireNodeFsrsRating(
   userId: string,
   nodeId: string,
@@ -756,13 +827,27 @@ export async function queryUserGamesExplorer(
 // Insights & Overview Analytics
 // ============================================================================
 
+function timeControlSqlPredicate(tc: TimeControlCategory, alias = "g"): string {
+  if (tc === "all") return "TRUE";
+  const col = `${alias}.time_control`;
+  const secExpr = `CASE WHEN ${col} ~ '^[0-9]+(\\+[0-9]+)?$' THEN split_part(${col}, '+', 1)::int + coalesce(nullif(split_part(${col}, '+', 2), '')::int, 0) * 40 ELSE NULL END`;
+  if (tc === "bullet") return `(${secExpr} IS NOT NULL AND ${secExpr} < 180)`;
+  if (tc === "blitz") return `(${secExpr} IS NOT NULL AND ${secExpr} >= 180 AND ${secExpr} < 600)`;
+  return `(${secExpr} IS NOT NULL AND ${secExpr} >= 600)`;
+}
+
 export async function getInsightsForUser(
   userId: string,
-  viewerUsernames: string[]
+  viewerUsernames: string[],
+  timeControl: TimeControlCategory = "all"
 ): Promise<InsightsData> {
   await ensureSchema();
   const pool = getPool();
   const normalizedNames = viewerUsernames.map((n) => n.trim().toLowerCase()).filter(Boolean);
+  const tcGamesSql = timeControlSqlPredicate(timeControl, "g");
+  const hasTcFilter = timeControl !== "all";
+  const puzJoinSql = hasTcFilter ? "JOIN games g ON g.id = p.game_id" : "";
+  const puzWhereTc = hasTcFilter ? `AND ${tcGamesSql}` : "";
 
   const [
     gameSummaryRes,
@@ -775,42 +860,44 @@ export async function getInsightsForUser(
     forecastPuzzlesRes,
     forecastRepRes,
     streakRes,
+    ratingHistoryRes,
   ] = await Promise.all([
     pool.query(
       `SELECT
          count(*)::int AS total_games,
-         count(*) FILTER (WHERE status = 'analyzed')::int AS analyzed_games,
-         count(*) FILTER (WHERE result = 'win')::int AS wins,
-         count(*) FILTER (WHERE result = 'draw')::int AS draws,
-         count(*) FILTER (WHERE result = 'loss')::int AS losses,
+         count(*) FILTER (WHERE g.status = 'analyzed')::int AS analyzed_games,
+         count(*) FILTER (WHERE g.result = 'win')::int AS wins,
+         count(*) FILTER (WHERE g.result = 'draw')::int AS draws,
+         count(*) FILTER (WHERE g.result = 'loss')::int AS losses,
          avg(
            CASE
-             WHEN white_accuracy IS NOT NULL AND lower(white_username) = ANY($2::text[]) THEN white_accuracy
-             WHEN black_accuracy IS NOT NULL AND lower(black_username) = ANY($2::text[]) THEN black_accuracy
+             WHEN g.white_accuracy IS NOT NULL AND lower(g.white_username) = ANY($2::text[]) THEN g.white_accuracy
+             WHEN g.black_accuracy IS NOT NULL AND lower(g.black_username) = ANY($2::text[]) THEN g.black_accuracy
              ELSE NULL
            END
          ) AS avg_accuracy,
-         count(*) FILTER (WHERE lower(white_username) = ANY($2::text[]))::int AS w_games,
-         count(*) FILTER (WHERE lower(white_username) = ANY($2::text[]) AND result = 'win')::int AS w_wins,
-         count(*) FILTER (WHERE lower(white_username) = ANY($2::text[]) AND result = 'draw')::int AS w_draws,
-         count(*) FILTER (WHERE lower(white_username) = ANY($2::text[]) AND result = 'loss')::int AS w_losses,
-         avg(CASE WHEN white_accuracy IS NOT NULL AND lower(white_username) = ANY($2::text[]) THEN white_accuracy ELSE NULL END) AS w_acc,
-         count(*) FILTER (WHERE lower(black_username) = ANY($2::text[]))::int AS b_games,
-         count(*) FILTER (WHERE lower(black_username) = ANY($2::text[]) AND result = 'win')::int AS b_wins,
-         count(*) FILTER (WHERE lower(black_username) = ANY($2::text[]) AND result = 'draw')::int AS b_draws,
-         count(*) FILTER (WHERE lower(black_username) = ANY($2::text[]) AND result = 'loss')::int AS b_losses,
-         avg(CASE WHEN black_accuracy IS NOT NULL AND lower(black_username) = ANY($2::text[]) THEN black_accuracy ELSE NULL END) AS b_acc
-       FROM games
-       WHERE user_id = $1`,
+         count(*) FILTER (WHERE lower(g.white_username) = ANY($2::text[]))::int AS w_games,
+         count(*) FILTER (WHERE lower(g.white_username) = ANY($2::text[]) AND g.result = 'win')::int AS w_wins,
+         count(*) FILTER (WHERE lower(g.white_username) = ANY($2::text[]) AND g.result = 'draw')::int AS w_draws,
+         count(*) FILTER (WHERE lower(g.white_username) = ANY($2::text[]) AND g.result = 'loss')::int AS w_losses,
+         avg(CASE WHEN g.white_accuracy IS NOT NULL AND lower(g.white_username) = ANY($2::text[]) THEN g.white_accuracy ELSE NULL END) AS w_acc,
+         count(*) FILTER (WHERE lower(g.black_username) = ANY($2::text[]))::int AS b_games,
+         count(*) FILTER (WHERE lower(g.black_username) = ANY($2::text[]) AND g.result = 'win')::int AS b_wins,
+         count(*) FILTER (WHERE lower(g.black_username) = ANY($2::text[]) AND g.result = 'draw')::int AS b_draws,
+         count(*) FILTER (WHERE lower(g.black_username) = ANY($2::text[]) AND g.result = 'loss')::int AS b_losses,
+         avg(CASE WHEN g.black_accuracy IS NOT NULL AND lower(g.black_username) = ANY($2::text[]) THEN g.black_accuracy ELSE NULL END) AS b_acc
+       FROM games g
+       WHERE g.user_id = $1 AND ${tcGamesSql}`,
       [userId, normalizedNames]
     ),
     pool.query(
       `SELECT
          count(*)::int AS total,
-         count(*) FILTER (WHERE times_seen > 0 AND srs_due_at IS NOT NULL AND srs_due_at <= now())::int AS due,
-         count(*) FILTER (WHERE times_seen = 0)::int AS unseen,
-         count(*) FILTER (WHERE fsrs_scheduled_days >= 30 OR srs_due_at >= now() + interval '30 days')::int AS mastered
-       FROM puzzles WHERE user_id = $1`,
+         count(*) FILTER (WHERE p.times_seen > 0 AND p.srs_due_at IS NOT NULL AND p.srs_due_at <= now())::int AS due,
+         count(*) FILTER (WHERE p.times_seen = 0)::int AS unseen,
+         count(*) FILTER (WHERE p.fsrs_scheduled_days >= 30 OR p.srs_due_at >= now() + interval '30 days')::int AS mastered
+       FROM puzzles p ${puzJoinSql}
+       WHERE p.user_id = $1 ${puzWhereTc}`,
       [userId]
     ),
     pool.query(
@@ -839,7 +926,7 @@ export async function getInsightsForUser(
            count(*) FILTER (WHERE lower(g.white_username) = ANY($2::text[]))::int AS w_count,
            count(*) FILTER (WHERE lower(g.black_username) = ANY($2::text[]))::int AS b_count
          FROM games g
-         WHERE g.user_id = $1 AND g.opening_name IS NOT NULL AND length(trim(g.opening_name)) > 0
+         WHERE g.user_id = $1 AND g.opening_name IS NOT NULL AND length(trim(g.opening_name)) > 0 AND ${tcGamesSql}
          GROUP BY 1
        ),
        puz_ops AS (
@@ -849,7 +936,7 @@ export async function getInsightsForUser(
            avg(LEAST(p.eval_drop, 1200))::float AS avg_drop
          FROM puzzles p
          JOIN games g ON g.id = p.game_id
-         WHERE p.user_id = $1 AND coalesce(p.opening_name, g.opening_name) IS NOT NULL
+         WHERE p.user_id = $1 AND coalesce(p.opening_name, g.opening_name) IS NOT NULL AND ${tcGamesSql}
          GROUP BY 1
        )
        SELECT go.eco, go.family_name AS name, go.games, go.wins, go.draws, go.losses,
@@ -863,22 +950,22 @@ export async function getInsightsForUser(
     ),
     pool.query(
       `SELECT
-         phase,
+         p.phase,
          count(*)::int AS puzzles,
-         round(avg(LEAST(eval_drop, 1200)))::int AS avg_drop,
-         coalesce(sum(times_correct)::float / nullif(sum(times_seen), 0), 0)::float AS accuracy
-       FROM puzzles
-       WHERE user_id = $1
-       GROUP BY phase`,
+         round(avg(LEAST(p.eval_drop, 1200)))::int AS avg_drop,
+         coalesce(sum(p.times_correct)::float / nullif(sum(p.times_seen), 0), 0)::float AS accuracy
+       FROM puzzles p ${puzJoinSql}
+       WHERE p.user_id = $1 ${puzWhereTc}
+       GROUP BY p.phase`,
       [userId]
     ),
     pool.query(
       `SELECT
          m AS motif,
          count(*)::int AS count,
-         coalesce(sum(times_correct)::float / nullif(sum(times_seen), 0), 0)::float AS accuracy
-       FROM puzzles, unnest(motifs) AS m
-       WHERE user_id = $1
+         coalesce(sum(p.times_correct)::float / nullif(sum(p.times_seen), 0), 0)::float AS accuracy
+       FROM puzzles p ${puzJoinSql}, unnest(p.motifs) AS m
+       WHERE p.user_id = $1 ${puzWhereTc}
        GROUP BY m
        ORDER BY count DESC
        LIMIT 12`,
@@ -919,6 +1006,29 @@ export async function getInsightsForUser(
        WHERE user_id = $1 AND created_at >= now() - interval '60 days'
        ORDER BY 1 DESC`,
       [userId]
+    ),
+    pool.query(
+      `SELECT
+         to_char(date_trunc('week', g.played_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS dt,
+         round(avg(
+           CASE
+             WHEN lower(g.white_username) = ANY($2::text[]) AND g.white_rating IS NOT NULL THEN g.white_rating
+             WHEN lower(g.black_username) = ANY($2::text[]) AND g.black_rating IS NOT NULL THEN g.black_rating
+             ELSE NULL
+           END
+         ))::int AS rating,
+         count(*)::int AS games
+       FROM games g
+       WHERE g.user_id = $1
+         AND ${tcGamesSql}
+         AND (
+           (lower(g.white_username) = ANY($2::text[]) AND g.white_rating IS NOT NULL)
+           OR (lower(g.black_username) = ANY($2::text[]) AND g.black_rating IS NOT NULL)
+         )
+       GROUP BY 1
+       ORDER BY 1 ASC
+       LIMIT 104`,
+      [userId, normalizedNames]
     ),
   ]);
 
@@ -1076,6 +1186,14 @@ export async function getInsightsForUser(
       lowClockBlunders,
       normalClockBlunders,
     },
+    ratingHistory: ratingHistoryRes.rows
+      .filter((r) => r.rating !== null && r.rating !== undefined)
+      .map((r) => ({
+        date: String(r.dt),
+        rating: Number(r.rating),
+        games: Number(r.games ?? 0),
+      })),
+    timeControl,
   };
 }
 
@@ -1324,7 +1442,12 @@ export async function generateRepertoireFromUserGames(params: {
   maxGames?: number;
   minFrequency?: number;
   maxPly?: number;
-}): Promise<{ repertoire: Repertoire; importedMoves: number; gamesScanned: number }> {
+}): Promise<{
+  repertoire: Repertoire;
+  importedMoves: number;
+  gamesScanned: number;
+  habitWarnings: HabitWarning[];
+}> {
   await ensureSchema();
   const pool = getPool();
   const normalizedNames = params.viewerUsernames.map((n) => n.trim().toLowerCase()).filter(Boolean);
@@ -1350,16 +1473,35 @@ export async function generateRepertoireFromUserGames(params: {
   const maxPly = Math.max(4, Math.min(params.maxPly ?? 12, 20));
 
   const colExpr = params.color === "white" ? "lower(white_username)" : "lower(black_username)";
-  const { rows: gameRows } =
+  const [gamesRes, blundersRes] = await Promise.all([
     targetNames.length > 0
-      ? await pool.query(
-          `SELECT pgn FROM games WHERE user_id = $1 AND ${colExpr} = ANY($2::text[]) ORDER BY played_at DESC LIMIT $3`,
+      ? pool.query(
+          `SELECT pgn, result FROM games WHERE user_id = $1 AND ${colExpr} = ANY($2::text[]) ORDER BY played_at DESC LIMIT $3`,
           [params.userId, targetNames, maxGames]
         )
-      : await pool.query(
-          `SELECT pgn FROM games WHERE user_id = $1 ORDER BY played_at DESC LIMIT $2`,
+      : pool.query(
+          `SELECT pgn, result FROM games WHERE user_id = $1 ORDER BY played_at DESC LIMIT $2`,
           [params.userId, maxGames]
-        );
+        ),
+    pool.query(
+      `SELECT fen, blunder_move, solution_san, max(LEAST(eval_drop, 1200))::int AS drop
+       FROM puzzles
+       WHERE user_id = $1 AND player_color = $2 AND (phase = 'opening' OR move_number <= 15)
+       GROUP BY 1, 2, 3`,
+      [params.userId, params.color]
+    ),
+  ]);
+  const gameRows = gamesRes.rows;
+
+  const blunderMap = new Map<string, { solutionSan: string; drop: number }>();
+  for (const b of blundersRes.rows) {
+    const key = `${normalizeFen4(String(b.fen))}|${String(b.blunder_move)}`;
+    const prev = blunderMap.get(key);
+    const drop = Number(b.drop ?? 0);
+    if (!prev || drop > prev.drop) {
+      blunderMap.set(key, { solutionSan: String(b.solution_san), drop });
+    }
+  }
 
   interface EdgeStat {
     moveUci: string;
@@ -1369,10 +1511,14 @@ export async function generateRepertoireFromUserGames(params: {
     nextFen: string;
     nextFen4: string;
     count: number;
+    wins: number;
+    draws: number;
+    losses: number;
   }
 
   const edgesByParent4 = new Map<string, Map<string, EdgeStat>>();
   for (const row of gameRows) {
+    const outcome = String(row.result) as GameResult;
     try {
       const chess = new Chess();
       chess.loadPgn(decodePgn(String(row.pgn)), { strict: false });
@@ -1404,10 +1550,16 @@ export async function generateRepertoireFromUserGames(params: {
             nextFen,
             nextFen4,
             count: 0,
+            wins: 0,
+            draws: 0,
+            losses: 0,
           };
           bucket.set(uci, stat);
         }
         stat.count++;
+        if (outcome === "win") stat.wins++;
+        else if (outcome === "draw") stat.draws++;
+        else stat.losses++;
       }
     } catch {
       // skip invalid PGN
@@ -1430,6 +1582,7 @@ export async function generateRepertoireFromUserGames(params: {
     comment: string;
     nag: string | null;
   }> = [];
+  const habitWarnings: HabitWarning[] = [];
   const canonicalFenByFen4 = new Map<string, string>([[startFen4, startFen]]);
   const visitedFen4 = new Set<string>([startFen4]);
   const queue: string[] = [startFen4];
@@ -1450,6 +1603,27 @@ export async function generateRepertoireFromUserGames(params: {
       picked++;
       const canonicalNextFen = canonicalFenByFen4.get(st.nextFen4) ?? st.nextFen;
       canonicalFenByFen4.set(st.nextFen4, canonicalNextFen);
+
+      const wr = Math.round(((st.wins + 0.5 * st.draws) / Math.max(1, st.count)) * 100);
+      let comment = `Played in ${st.count} of your ${params.color} games (${wr}% score)`;
+      let nag: string | null = null;
+      if (st.isUserMove) {
+        const blunder = blunderMap.get(`${parentFen4}|${st.moveUci}`);
+        const warning = evaluateOpeningHabit({
+          ply: st.ply,
+          moveSan: st.moveSan,
+          moveUci: st.moveUci,
+          games: st.count,
+          winRate: wr,
+          blunder,
+        });
+        if (warning) {
+          nag = "?!";
+          comment += ` · Habit Alert: ${warning.reason}`;
+          habitWarnings.push(warning);
+        }
+      }
+
       collected.push({
         fen: canonicalNextFen,
         parentFen: canonicalParentFen,
@@ -1457,8 +1631,8 @@ export async function generateRepertoireFromUserGames(params: {
         moveSan: st.moveSan,
         ply: st.ply,
         isUserMove: st.isUserMove,
-        comment: `Played in ${st.count} of your ${params.color} games`,
-        nag: null,
+        comment,
+        nag,
       });
       if (!visitedFen4.has(st.nextFen4)) {
         visitedFen4.add(st.nextFen4);
@@ -1485,5 +1659,5 @@ export async function generateRepertoireFromUserGames(params: {
         })
       : 0;
 
-  return { repertoire, importedMoves, gamesScanned: gameRows.length };
+  return { repertoire, importedMoves, gamesScanned: gameRows.length, habitWarnings: habitWarnings.slice(0, 12) };
 }

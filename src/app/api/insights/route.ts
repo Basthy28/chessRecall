@@ -1,6 +1,7 @@
 import { getUserFromRequest } from "@/lib/supabase";
 import { getInsightsForUser, listRepertoiresForUser } from "@/lib/repertoireDb";
 import { listGamesPage } from "@/lib/localDb";
+import type { TimeControlCategory } from "@/types";
 
 export async function GET(request: Request): Promise<Response> {
   const sessionUser = await getUserFromRequest(request);
@@ -13,9 +14,12 @@ export async function GET(request: Request): Promise<Response> {
     .split(",")
     .map((v) => v.trim().toLowerCase())
     .filter(Boolean);
+  const tcRaw = url.searchParams.get("timeControl") ?? "all";
+  const timeControl: TimeControlCategory =
+    tcRaw === "bullet" || tcRaw === "blitz" || tcRaw === "rapid" ? tcRaw : "all";
 
   const [insights, repertoires, recentGames] = await Promise.all([
-    getInsightsForUser(sessionUser.id, viewers),
+    getInsightsForUser(sessionUser.id, viewers, timeControl),
     listRepertoiresForUser(sessionUser.id),
     listGamesPage({
       userId: sessionUser.id,

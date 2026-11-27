@@ -235,6 +235,33 @@ export interface RepertoireTrainCard {
   line_moves: Array<{ move_uci: string; move_san: string; fen: string; ply: number; comment: string }>;
 }
 
+export interface RepertoireLineDrillStep {
+  node: RepertoireNode;
+  fenBefore: string;
+}
+
+export interface RepertoireLineDrill {
+  id: string;
+  repertoire_id: string;
+  repertoire_name: string;
+  repertoire_color: "white" | "black";
+  opening_name: string | null;
+  due_user_moves: number;
+  steps: RepertoireLineDrillStep[];
+}
+
+export interface HabitWarning {
+  ply: number;
+  moveSan: string;
+  moveUci: string;
+  games: number;
+  winRate: number;
+  suggestedSan?: string;
+  reason: string;
+}
+
+export type TimeControlCategory = "all" | "bullet" | "blitz" | "rapid";
+
 export interface OpeningLeak {
   repertoire_id: string;
   repertoire_name: string;
@@ -369,6 +396,12 @@ export interface InsightsData {
     lowClockBlunders: number;
     normalClockBlunders: number;
   };
+  ratingHistory?: Array<{
+    date: string;
+    rating: number;
+    games: number;
+  }>;
+  timeControl?: TimeControlCategory;
 }
 
 export interface LichessGame {
