@@ -19,7 +19,7 @@ import InsightsDashboard from "@/components/insights/InsightsDashboard";
 import AuthModal, { type AuthModalMode } from "@/components/auth/AuthModal";
 import { useAuth } from "@/hooks/useAuth";
 import { createBrowserClient } from "@/lib/supabase";
-import { BOARD_THEMES, usePreferences, type BoardThemeKey } from "@/lib/preferences";
+import { BOARD_THEMES, playChessSound, usePreferences, type BoardThemeKey } from "@/lib/preferences";
 import {
   readLinkedAccounts,
   saveLinkedAccounts,
@@ -229,26 +229,30 @@ export default function TrainingDashboard() {
         )}
 
         <div className="relative flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => updatePrefs({ soundEnabled: !prefs.soundEnabled })}
-            className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-            title={prefs.soundEnabled ? "Mute sounds" : "Enable sounds"}
-          >
-            {prefs.soundEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
-          </button>
+          {userId && (
+            <>
+              <button
+                type="button"
+                onClick={() => updatePrefs({ soundEnabled: !prefs.soundEnabled })}
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                title={prefs.soundEnabled ? "Mute sounds" : "Enable sounds"}
+              >
+                {prefs.soundEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
+              </button>
 
-          <button
-            type="button"
-            onClick={() => setShowPrefs((v) => !v)}
-            className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-            title="Board theme & preferences"
-          >
-            <Settings2 className="h-4 w-4" />
-          </button>
+              <button
+                type="button"
+                onClick={() => setShowPrefs((v) => !v)}
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                title="Board theme & preferences"
+              >
+                <Settings2 className="h-4 w-4" />
+              </button>
+            </>
+          )}
 
-          {showPrefs && (
-            <div className="absolute right-0 top-11 z-50 w-64 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] p-3.5 shadow-[var(--shadow-lg)] flex flex-col gap-3">
+          {userId && showPrefs && (
+            <div className="absolute right-0 top-11 z-50 w-68 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] p-3.5 shadow-[var(--shadow-lg)] flex flex-col gap-3">
               <div className="text-xs font-bold text-[var(--text-primary)]">Board &amp; Training Preferences</div>
               <div>
                 <div className="text-[10px] font-bold uppercase text-[var(--text-muted)]">Board Theme</div>
@@ -278,6 +282,40 @@ export default function TrainingDashboard() {
                 </div>
               </div>
 
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
+                  <span>Sound Volume</span>
+                  <span className="font-mono text-[11px] text-[var(--text-primary)]">
+                    {prefs.soundEnabled ? `${prefs.soundVolume}%` : "Muted"}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={prefs.soundVolume}
+                  onChange={(e) => {
+                    const nextVol = Number(e.target.value);
+                    updatePrefs({ soundVolume: nextVol, soundEnabled: nextVol > 0 });
+                  }}
+                  aria-label="Sound volume"
+                  className="w-full accent-[var(--accent)]"
+                />
+                <div className="flex items-center gap-1">
+                  {(["move", "capture", "check"] as const).map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      onClick={() => playChessSound(s, true, Math.max(20, prefs.soundVolume))}
+                      className="flex-1 rounded border border-[var(--border)] bg-[#141310] py-1 text-[10px] font-semibold capitalize text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    >
+                      {s}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <label className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
                 <span>Show Coordinates</span>
                 <input
@@ -304,50 +342,38 @@ export default function TrainingDashboard() {
             </div>
           )}
 
-          {!authLoading &&
-            (userId ? (
-              <div className="flex items-center gap-2">
-                {chessComAvatar && (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img
-                    src={chessComAvatar}
-                    alt="avatar"
-                    width={26}
-                    height={26}
-                    className="rounded-full border border-[var(--border)] object-cover shrink-0"
-                  />
-                )}
-                <span
-                  title={userEmail ?? undefined}
-                  className="hidden xl:inline max-w-[100px] truncate text-xs font-medium text-[var(--text-secondary)]"
-                >
-                  {shortHandle}
-                </span>
-                <button
-                  type="button"
-                  onClick={handleSignOut}
-                  className="rounded-lg border border-[var(--border)] px-2.5 py-1 text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap"
-                >
-                  Sign Out
-                </button>
-              </div>
-            ) : (
+          {!authLoading && userId && (
+            <div className="flex items-center gap-2">
+              {chessComAvatar && (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={chessComAvatar}
+                  alt="avatar"
+                  width={26}
+                  height={26}
+                  className="rounded-full border border-[var(--border)] object-cover shrink-0"
+                />
+              )}
+              <span
+                title={userEmail ?? undefined}
+                className="hidden xl:inline max-w-[100px] truncate text-xs font-medium text-[var(--text-secondary)]"
+              >
+                {shortHandle}
+              </span>
               <button
                 type="button"
-                onClick={() => {
-                  setAuthModalMode("signin");
-                  setShowAuthModal(true);
-                }}
-                className="rounded-lg border border-[var(--green)]/40 bg-[var(--green-dim)] px-3.5 py-1.5 text-xs font-bold text-[var(--green)]"
+                onClick={handleSignOut}
+                className="rounded-lg border border-[var(--border)] px-2.5 py-1 text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap"
               >
-                Sign In
+                Sign Out
               </button>
-            ))}
+            </div>
+          )}
         </div>
       </header>
 
       {!authLoading && !userId && (
-        <div className="flex flex-1 flex-col items-center justify-center gap-5 px-6 py-16 text-center">
+        <main className="flex flex-1 flex-col items-center justify-center gap-5 px-6 py-16 text-center">
           <div className="flex h-16 w-16 items-center justify-center rounded-2xl border border-[var(--accent)]/30 bg-[var(--accent-dim)]">
             <KnightIcon />
           </div>
@@ -369,7 +395,7 @@ export default function TrainingDashboard() {
           >
             Sign In to Start Training
           </button>
-        </div>
+        </main>
       )}
 
       {!authLoading && userId && (

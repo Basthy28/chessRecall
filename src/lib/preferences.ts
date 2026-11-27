@@ -50,6 +50,7 @@ export const BOARD_THEMES: Record<BoardThemeKey, BoardThemeDef> = {
 
 export interface UserPreferences {
   soundEnabled: boolean;
+  soundVolume: number; // 0..100
   boardTheme: BoardThemeKey;
   showCoordinates: boolean;
   dailyGoal: number;
@@ -59,28 +60,14 @@ const PREFS_KEY = "chessRecall:preferences:v1";
 
 const DEFAULT_PREFS: UserPreferences = {
   soundEnabled: true,
+  soundVolume: 70,
   boardTheme: "walnut",
   showCoordinates: true,
   dailyGoal: 20,
 };
 
-let audioCtx: AudioContext | null = null;
 let cachedSnapshot: UserPreferences | null = null;
 let cachedRawJson: string | null = null;
-
-function getAudioContext(): AudioContext | null {
-  if (typeof window === "undefined") return null;
-  if (!audioCtx) {
-    const Ctx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (Ctx) audioCtx = new Ctx();
-  }
-  if (audioCtx && audioCtx.state === "suspended") {
-    void audioCtx.resume().catch(() => undefined);
-  }
-  return audioCtx;
-}
 
 export type ChessSoundType =
   | "move"
@@ -89,96 +76,99 @@ export type ChessSoundType =
   | "castle"
   | "correct"
   | "wrong"
-  | "complete";
+  | "complete"
+  | "low-time";
 
-export function playChessSound(type: ChessSoundType, enabled = true): void {
-  if (!enabled) return;
-  const ctx = getAudioContext();
-  if (!ctx) return;
+const SOUND_FILE_MAP: Record<Exclude<ChessSoundType, "castle">, string> = {
+  move: "/sounds/Move.mp3",
+  capture: "/sounds/Capture.mp3",
+  check: "/sounds/Check.mp3",
+  correct: "/sounds/Confirmation.mp3",
+  wrong: "/sounds/Error.mp3",
+  complete: "/sounds/GenericNotify.mp3",
+  "low-time": "/sounds/LowTime.mp3",
+};
 
+const audioElementCache = new Map<string, HTMLAudioElement>();
+const lastPlayedAt = new Map<ChessSoundType, number>();
+const DEBOUNCE_MS = 55;
+
+function getOrPreloadAudio(src: string): HTMLAudioElement | null {
+  if (typeof window === "undefined" || typeof Audio === "undefined") return null;
+  let base = audioElementCache.get(src);
+  if (!base) {
+    base = new Audio(src);
+    base.preload = "auto";
+    audioElementCache.set(src, base);
+  }
+  return base;
+}
+
+function playSample(src: string, volume01: number): void {
+  const base = getOrPreloadAudio(src);
+  if (!base) return;
   try {
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-
-    switch (type) {
-      case "move": {
-        osc.type = "triangle";
-        osc.frequency.setValueAtTime(220, now);
-        osc.frequency.exponentialRampToValueAtTime(110, now + 0.055);
-        gain.gain.setValueAtTime(0.16, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
-        osc.start(now);
-        osc.stop(now + 0.065);
-        break;
-      }
-      case "capture": {
-        osc.type = "sawtooth";
-        osc.frequency.setValueAtTime(310, now);
-        osc.frequency.exponentialRampToValueAtTime(95, now + 0.075);
-        gain.gain.setValueAtTime(0.18, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
-        osc.start(now);
-        osc.stop(now + 0.085);
-        break;
-      }
-      case "castle": {
-        osc.type = "triangle";
-        osc.frequency.setValueAtTime(260, now);
-        osc.frequency.setValueAtTime(340, now + 0.05);
-        gain.gain.setValueAtTime(0.14, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
-        osc.start(now);
-        osc.stop(now + 0.12);
-        break;
-      }
-      case "check": {
-        osc.type = "sine";
-        osc.frequency.setValueAtTime(520, now);
-        osc.frequency.exponentialRampToValueAtTime(380, now + 0.12);
-        gain.gain.setValueAtTime(0.16, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
-        osc.start(now);
-        osc.stop(now + 0.135);
-        break;
-      }
-      case "correct": {
-        osc.type = "sine";
-        osc.frequency.setValueAtTime(523.25, now);
-        osc.frequency.setValueAtTime(659.25, now + 0.065);
-        gain.gain.setValueAtTime(0.13, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
-        osc.start(now);
-        osc.stop(now + 0.19);
-        break;
-      }
-      case "wrong": {
-        osc.type = "sawtooth";
-        osc.frequency.setValueAtTime(175, now);
-        osc.frequency.exponentialRampToValueAtTime(120, now + 0.14);
-        gain.gain.setValueAtTime(0.12, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
-        osc.start(now);
-        osc.stop(now + 0.16);
-        break;
-      }
-      case "complete": {
-        osc.type = "sine";
-        osc.frequency.setValueAtTime(523.25, now);
-        osc.frequency.setValueAtTime(659.25, now + 0.08);
-        osc.frequency.setValueAtTime(783.99, now + 0.16);
-        gain.gain.setValueAtTime(0.14, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
-        osc.start(now);
-        osc.stop(now + 0.34);
-        break;
-      }
+    const instance = base.cloneNode(true) as HTMLAudioElement;
+    instance.volume = Math.max(0, Math.min(1, volume01));
+    const p = instance.play();
+    if (p && typeof p.catch === "function") {
+      p.catch(() => undefined);
     }
   } catch {
-    // ignore audio errors
+    // ignore autoplay / audio errors
   }
+}
+
+export function soundForMove(
+  move: {
+    captured?: unknown;
+    san?: string;
+    flags?: string;
+    isKingsideCastle?: () => boolean;
+    isQueensideCastle?: () => boolean;
+  },
+  inCheck: boolean
+): ChessSoundType {
+  if (inCheck) return "check";
+  if (
+    move.isKingsideCastle?.() ||
+    move.isQueensideCastle?.() ||
+    move.san === "O-O" ||
+    move.san === "O-O-O" ||
+    (move.flags && (move.flags.includes("k") || move.flags.includes("q")))
+  ) {
+    return "castle";
+  }
+  if (move.captured) return "capture";
+  return "move";
+}
+
+export function playChessSound(
+  type: ChessSoundType,
+  enabled = true,
+  volumePercent?: number
+): void {
+  if (!enabled || typeof window === "undefined") return;
+  if (typeof document !== "undefined" && document.hidden) return;
+
+  const now = performance.now();
+  const prevAt = lastPlayedAt.get(type) ?? 0;
+  if (now - prevAt < DEBOUNCE_MS) return;
+  lastPlayedAt.set(type, now);
+
+  const volPct = volumePercent ?? readPreferences().soundVolume;
+  const vol = Math.max(0, Math.min(1, volPct / 100));
+  if (vol <= 0) return;
+
+  if (type === "castle") {
+    playSample(SOUND_FILE_MAP.move, vol);
+    window.setTimeout(() => {
+      playSample(SOUND_FILE_MAP.move, vol * 0.85);
+    }, 85);
+    return;
+  }
+
+  playSample(SOUND_FILE_MAP[type], vol);
 }
 
 export function readPreferences(): UserPreferences {
@@ -190,6 +180,13 @@ export function readPreferences(): UserPreferences {
     const parsed = JSON.parse(raw) as Partial<UserPreferences>;
     const snapshot: UserPreferences = {
       soundEnabled: parsed.soundEnabled ?? DEFAULT_PREFS.soundEnabled,
+      soundVolume:
+        typeof parsed.soundVolume === "number" &&
+        Number.isFinite(parsed.soundVolume) &&
+        parsed.soundVolume >= 0 &&
+        parsed.soundVolume <= 100
+          ? Math.round(parsed.soundVolume)
+          : DEFAULT_PREFS.soundVolume,
       boardTheme:
         parsed.boardTheme && parsed.boardTheme in BOARD_THEMES
           ? parsed.boardTheme
