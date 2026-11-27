@@ -7,6 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
+    "test": "tsx --test tests/*.test.ts",
     "worker": "npx tsx src/workers/analyzeGame.worker.ts",
     "redis:up": "docker compose -f docker-compose.redis.yml up -d",
     "redis:down": "docker compose -f docker-compose.redis.yml down",
@@ -19,11 +20,13 @@
     "chess.js": "^1.4.0",
     "chessground": "^9.2.1",
     "ioredis": "^5.10.1",
+    "lucide-react": "^1.82.0",
     "next": "16.2.2",
     "pg": "^8.16.3",
     "react": "19.2.4",
     "react-dom": "19.2.4",
-    "stockfish": "^18.0.7"
+    "stockfish": "^18.0.7",
+    "ts-fsrs": "^5.4.2"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",

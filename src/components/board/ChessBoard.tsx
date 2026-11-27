@@ -7,11 +7,12 @@ import type { Api } from "chessground/api";
 import type { Config } from "chessground/config";
 import type { Color, Key } from "chessground/types";
 import type { DrawShape } from "chessground/draw";
+import { BOARD_THEMES, type BoardThemeKey } from "@/lib/preferences";
 
 export interface MoveAnnotationOverlay {
-  square: Key;   // destination square of the annotated move
-  symbol: string; // "!!", "?", "!?", "★", etc.
-  color: string;  // CSS color
+  square: Key;
+  symbol: string;
+  color: string;
 }
 
 interface ChessBoardProps {
@@ -24,8 +25,9 @@ interface ChessBoardProps {
   className?: string;
   showCoordinates?: boolean;
   annotation?: MoveAnnotationOverlay;
-  /** Engine best-move arrows rendered via Chessground drawable API */
   shapes?: DrawShape[];
+  theme?: BoardThemeKey;
+  highlightSquare?: Key | null;
 }
 
 function getLegalDests(fen: string): Map<Key, Key[]> {
@@ -57,7 +59,6 @@ function getAllSideDests(fen: string): Map<Key, Key[]> {
       merged.set(from, current);
     }
   };
-
   addFrom(getLegalDests(fen));
   addFrom(getLegalDests(swapFenTurn(fen)));
   return merged;
@@ -74,8 +75,8 @@ function getCheckColor(fen: string): Color | false {
 }
 
 function squareToPercent(square: Key, orientation: Color): { left: string; top: string } {
-  const file = square.charCodeAt(0) - 97; // a=0..h=7
-  const rank = parseInt(square[1], 10) - 1; // 1=0..8=7
+  const file = square.charCodeAt(0) - 97;
+  const rank = parseInt(square[1], 10) - 1;
   const col = orientation === "white" ? file : 7 - file;
   const row = orientation === "white" ? 7 - rank : rank;
   return {
@@ -92,20 +93,21 @@ export default function ChessBoard({
   interactive = true,
   allowAnyColorMoves = false,
   className = "",
-  showCoordinates = false,
+  showCoordinates = true,
   annotation,
   shapes,
+  theme = "walnut",
+  highlightSquare = null,
 }: ChessBoardProps) {
   const innerRef = useRef<HTMLDivElement>(null);
   const apiRef = useRef<Api | null>(null);
   const onMoveRef = useRef(onMove);
+  const themeDef = BOARD_THEMES[theme] ?? BOARD_THEMES.walnut;
 
-  // Sync onMove ref
   useEffect(() => {
     onMoveRef.current = onMove;
   }, [onMove]);
 
-  // ── Initialize once after mount ────────────────────────────────────
   useEffect(() => {
     const el = innerRef.current;
     if (!el) return;
@@ -131,13 +133,17 @@ export default function ChessBoard({
         dests,
         showDests: true,
       },
-      animation: { enabled: true, duration: 150 },
-      highlight: { lastMove: true, check: true },
+      animation: { enabled: true, duration: 140 },
+      highlight: {
+        lastMove: true,
+        check: true,
+        custom: highlightSquare ? new Map([[highlightSquare, "hint-square"]]) : undefined,
+      },
       premovable: { enabled: false },
       draggable: { enabled: interactive },
       selectable: { enabled: interactive },
       drawable: {
-        enabled: true,          // allows shift+drag user arrows
+        enabled: true,
         eraseOnClick: false,
         autoShapes: shapes ?? [],
       },
@@ -148,28 +154,9 @@ export default function ChessBoard({
 
     apiRef.current = Chessground(el, config);
 
-    /*
-     * Arrow-drawing coordinate fix.
-     *
-     * Chessground caches `cg-board.getBoundingClientRect()` at init time.
-     * If the board's screen position changes after init (layout shifts, sticky
-     * headers settling, flex reflows), the cached bounds become stale. Arrow
-     * drawing uses these cached bounds to map click coordinates → squares,
-     * causing the "one-square-off" bug. Piece movement does NOT show this bug
-     * because pieces are positioned with percentage-based transforms relative
-     * to the board element, which are always visually correct regardless of
-     * cached absolute bounds.
-     *
-     * Fix: call `redrawAll()` (which clears the bounds cache) via:
-     *   1. A `requestAnimationFrame` immediately after init — catches the
-     *      first post-layout-paint position.
-     *   2. A `ResizeObserver` on the board container — catches any subsequent
-     *      layout shifts (window resize, sidebar toggle, etc.).
-     */
     const rafId = requestAnimationFrame(() => {
       apiRef.current?.redrawAll();
     });
-
     const resizeObserver = new ResizeObserver(() => {
       apiRef.current?.redrawAll();
     });
@@ -184,10 +171,8 @@ export default function ChessBoard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // ── Sync prop changes to the running instance ──────────────────────
   useEffect(() => {
     if (!apiRef.current) return;
-
     const currentFen = fen ?? "start";
     const turnColor = getTurnColor(currentFen);
     const checkColor = getCheckColor(currentFen);
@@ -203,6 +188,11 @@ export default function ChessBoard({
       turnColor,
       check: checkColor,
       lastMove: lastMove ?? undefined,
+      highlight: {
+        lastMove: true,
+        check: true,
+        custom: highlightSquare ? new Map([[highlightSquare, "hint-square"]]) : new Map(),
+      },
       movable: {
         free: false,
         color: interactive ? (allowAnyColorMoves ? "both" : turnColor) : undefined,
@@ -210,9 +200,8 @@ export default function ChessBoard({
         showDests: true,
       },
     });
-  }, [fen, orientation, lastMove, interactive, allowAnyColorMoves]);
+  }, [fen, orientation, lastMove, interactive, allowAnyColorMoves, highlightSquare]);
 
-  // ── Sync engine arrow shapes ─────────────────────────────────────────
   useEffect(() => {
     if (!apiRef.current) return;
     apiRef.current.set({
@@ -223,32 +212,32 @@ export default function ChessBoard({
   return (
     <div
       className={`chess-recall-board relative ${className}`}
-      style={{
-        paddingBottom: "100%",
-        overflow: "visible",
-        borderRadius: "6px",
-      }}
+      style={
+        {
+          paddingBottom: "100%",
+          overflow: "visible",
+          borderRadius: "8px",
+          "--board-light": themeDef.light,
+          "--board-dark": themeDef.dark,
+        } as React.CSSProperties
+      }
     >
       {showCoordinates && (
         <div style={{ position: "absolute", inset: 0, pointerEvents: "none", zIndex: 3 }}>
           {(() => {
             const files = ["a", "b", "c", "d", "e", "f", "g", "h"];
             const ranks = ["1", "2", "3", "4", "5", "6", "7", "8"];
-
             const fileOrder = orientation === "white" ? files : [...files].reverse();
             const rankOrderTopToBottom = orientation === "white" ? [...ranks].reverse() : ranks;
 
-            const fileIndex = (file: string) => files.indexOf(file);
-            const rankIndex = (rank: string) => ranks.indexOf(rank);
             const isDarkSquare = (file: string, rank: string) => {
-              const f = fileIndex(file);
-              const r = rankIndex(rank);
-              if (f < 0 || r < 0) return false;
-              return (f + r) % 2 === 0;
+              const f = files.indexOf(file);
+              const r = ranks.indexOf(rank);
+              return f >= 0 && r >= 0 && (f + r) % 2 === 0;
             };
 
-            const labelColorForSquare = (file: string, rank: string) =>
-              isDarkSquare(file, rank) ? "rgba(240, 217, 181, 0.92)" : "rgba(181, 136, 99, 0.92)";
+            const labelColor = (file: string, rank: string) =>
+              isDarkSquare(file, rank) ? themeDef.coordOnDark : themeDef.coordOnLight;
 
             return (
               <>
@@ -260,12 +249,10 @@ export default function ChessBoard({
                       style={{
                         position: "absolute",
                         bottom: "2px",
-                        left: `calc(${idx * 12.5}% + 3px)`,
-                        fontSize: "11px",
+                        left: `calc(${idx * 12.5}% + 4px)`,
+                        fontSize: "10px",
                         fontWeight: 800,
-                        letterSpacing: "0.02em",
-                        color: labelColorForSquare(file, rank),
-                        textShadow: "0 1px 1px rgba(0,0,0,0.45)",
+                        color: labelColor(file, rank),
                         userSelect: "none",
                         lineHeight: 1,
                       }}
@@ -274,7 +261,6 @@ export default function ChessBoard({
                     </span>
                   );
                 })}
-
                 {rankOrderTopToBottom.map((rank, idx) => {
                   const displayFile = orientation === "white" ? "h" : "a";
                   return (
@@ -283,12 +269,10 @@ export default function ChessBoard({
                       style={{
                         position: "absolute",
                         top: `calc(${idx * 12.5}% + 3px)`,
-                        right: "2px",
-                        fontSize: "11px",
+                        right: "4px",
+                        fontSize: "10px",
                         fontWeight: 800,
-                        letterSpacing: "0.02em",
-                        color: labelColorForSquare(displayFile, rank),
-                        textShadow: "0 1px 1px rgba(0,0,0,0.45)",
+                        color: labelColor(displayFile, rank),
                         userSelect: "none",
                         lineHeight: 1,
                       }}
@@ -304,7 +288,7 @@ export default function ChessBoard({
       )}
       <div
         ref={innerRef}
-        style={{ position: "absolute", top: 0, left: 0, width: "100%", height: "100%" }}
+        style={{ position: "absolute", top: 0, left: 0, width: "100%", height: "100%", borderRadius: "8px", overflow: "hidden" }}
       />
       {annotation && (() => {
         const pos = squareToPercent(annotation.square, orientation);
@@ -327,7 +311,7 @@ export default function ChessBoard({
               justifyContent: "center",
               fontSize: "clamp(8px, 1.8vw, 13px)",
               fontWeight: 900,
-              boxShadow: "0 1px 4px rgba(0,0,0,0.7)",
+              boxShadow: "0 2px 6px rgba(0,0,0,0.65)",
               lineHeight: 1,
               transform: "translate(-2px, -2px)",
             }}

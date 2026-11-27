@@ -2,6 +2,7 @@ import { Chess } from "chess.js";
 import { getGameByIdForUser } from "@/lib/localDb";
 import { getUserFromRequest } from "@/lib/supabase";
 import { decodePgn } from "@/lib/pgnCodec";
+import { detectOpeningFromPositions } from "@/lib/ecoBook";
 
 function normalizeName(value: unknown): string {
   return typeof value === "string" ? value.trim().toLowerCase() : "";
@@ -28,9 +29,8 @@ export async function POST(request: Request): Promise<Response> {
   if (!sessionUser) {
     return Response.json({ error: "Unauthorized" }, { status: 401 });
   }
-  const userId = sessionUser.id;
 
-  const data = await getGameByIdForUser(gameId, userId);
+  const data = await getGameByIdForUser(gameId, sessionUser.id);
   if (!data) {
     return Response.json({ error: "Game not found." }, { status: 404 });
   }
@@ -43,44 +43,37 @@ export async function POST(request: Request): Promise<Response> {
     return Response.json({ error: "Could not parse PGN for this game." }, { status: 422 });
   }
 
-  // Parse %clk annotations from PGN comments.
-  // chess.js exposes comments per move via history({ verbose: true }) — they live in
-  // the raw PGN as { [FEN]: "comment" }. We extract them directly from the PGN text.
   const clkRegex = /\[%clk\s+(\d+):(\d+):(\d+(?:\.\d+)?)\]/g;
-  const clkTimes: number[] = []; // seconds remaining after each ply
+  const clkTimes: number[] = [];
   let m: RegExpExecArray | null;
-  // chess.js doesn't expose comments in verbose history, so parse raw PGN
-  const pgnText: string = decodedPgn;
   clkRegex.lastIndex = 0;
-  while ((m = clkRegex.exec(pgnText)) !== null) {
+  while ((m = clkRegex.exec(decodedPgn)) !== null) {
     const h = parseInt(m[1], 10);
     const min = parseInt(m[2], 10);
     const sec = parseFloat(m[3]);
     clkTimes.push(h * 3600 + min * 60 + sec);
   }
 
-  // Also try Lichess-style { [%clk h:mm:ss] } in move comments embedded in history
-  // (already covered by the regex above since we scan the full PGN text)
-
   const verboseMoves = chess.history({ verbose: true });
   const replay = new Chess();
   const positions: string[] = [replay.fen()];
-  const moves: Array<{ ply: number; san: string; from: string; to: string; timeSpentMs: number | null }> = [];
+  const moves: Array<{
+    ply: number;
+    san: string;
+    from: string;
+    to: string;
+    promotion?: string;
+    timeSpentMs: number | null;
+  }> = [];
 
   for (let i = 0; i < verboseMoves.length; i++) {
     const mv = verboseMoves[i];
     replay.move(mv.san);
     positions.push(replay.fen());
 
-    // Time spent = clock before move − clock after move.
-    // clkTimes[i] is remaining time right after move i (0-indexed).
-    // Clock before first move of each color = initial clock (we don't know it here,
-    // so we can only compute diff between consecutive same-color moves).
-    // Simplest: diff between previous clock for same color and current clock.
     let timeSpentMs: number | null = null;
     if (clkTimes.length > 0) {
       const clkAfter = clkTimes[i] ?? null;
-      // Previous clock for the same color is clkTimes[i - 2] (two plies back)
       const clkBefore = i >= 2 ? (clkTimes[i - 2] ?? null) : null;
       if (clkAfter !== null && clkBefore !== null) {
         timeSpentMs = Math.round((clkBefore - clkAfter) * 1000);
@@ -92,6 +85,7 @@ export async function POST(request: Request): Promise<Response> {
       san: mv.san,
       from: mv.from,
       to: mv.to,
+      promotion: mv.promotion,
       timeSpentMs,
     });
   }
@@ -103,6 +97,11 @@ export async function POST(request: Request): Promise<Response> {
     : viewerUsernames.some((name) => name === blackName)
       ? "black"
       : null;
+
+  const detectedOpening =
+    data.opening_eco && data.opening_name
+      ? { eco: data.opening_eco, name: data.opening_name }
+      : detectOpeningFromPositions(positions);
 
   return Response.json({
     game: {
@@ -117,8 +116,14 @@ export async function POST(request: Request): Promise<Response> {
       result: data.result,
       status: data.status,
       playerColor,
+      openingEco: detectedOpening?.eco ?? null,
+      openingName: detectedOpening?.name ?? null,
+      whiteAccuracy: data.white_accuracy ?? null,
+      blackAccuracy: data.black_accuracy ?? null,
+      analysisSummary: data.analysis_summary ?? null,
     },
     positions,
     moves,
+    cachedAnnotations: data.annotations_json ?? null,
   });
 }

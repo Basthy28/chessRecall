@@ -1,5 +1,4 @@
 // ── Load .env.local for standalone worker process ──────────────────
-// Next.js loads .env.local automatically, but `npx tsx` does not.
 import { readFileSync, existsSync } from "fs";
 import { resolve } from "path";
 {
@@ -21,25 +20,6 @@ import { resolve } from "path";
   }
 }
 
-/**
- * analyzeGame.worker.ts
- *
- * BullMQ Worker — Phase 2 implementation.
- *
- * Responsibilities:
- *   1. Pull a Game from the Redis queue.
- *   2. Initialize Stockfish engine (UCI protocol).
- *   3. Pre-evaluate ALL N+1 positions in one pass (both players).
- *   4. Classify every move using Lichess win% formula.
- *   5. Detect player blunders and misses → create SRS puzzles.
- *   6. Persist move_annotations and puzzles to Supabase.
- *
- * Run this file directly with:
- *   npx tsx src/workers/analyzeGame.worker.ts
- *
- * NOTE: This file runs in Node.js — NOT in Next.js / browser context.
- */
-
 import { Worker, Job } from "bullmq";
 import IORedis from "ioredis";
 import { Chess } from "chess.js";
@@ -52,26 +32,37 @@ const initEngine = require("stockfish") as (
 import type {
   AnalyzeGameJobData,
   AnalyzeGameJobResult,
+  GameAnalysisSummary,
+  GameClassificationCounts,
   GameStatus,
+  MoveClassification,
   Puzzle,
   PuzzlePhase,
   PuzzleTrainingKind,
+  StoredMoveAnnotation,
 } from "@/types";
 import { DEFAULT_VALIDATOR_CONFIG } from "@/types";
-import { classifyMove, getExpectedPoints, isSacrificeMove } from "@/lib/analysis";
+import { getExpectedPoints } from "@/lib/analysis";
 import { ANALYZE_QUEUE_NAME } from "@/lib/constants";
-import { insertPuzzle, updateGameStatus } from "@/lib/localDb";
+import { detectOpeningFromPositions } from "@/lib/ecoBook";
+import {
+  deletePuzzlesForGame,
+  insertPuzzle,
+  saveGameAnalysis,
+  snapshotPuzzleProgressForGame,
+  updateGameStatus,
+} from "@/lib/localDb";
+import { detectPuzzleMotifs } from "@/lib/motifs";
 import { decodePgn } from "@/lib/pgnCodec";
+import { classifyReviewedMove, getMoveAccuracyFromScores } from "@/lib/reviewReporter";
 import { startAutoSync } from "./autoSync.worker";
 
-// ── Stockfish engine type ───────────────────────────────────────────
 interface StockfishEngine {
   listener?: (line: string) => void;
   sendCommand: (cmd: string) => void;
   terminate?: () => void;
 }
 
-// ── Position shape from PGN parsing ────────────────────────────────
 interface Position {
   fen: string;
   movePlayed: string;
@@ -80,11 +71,10 @@ interface Position {
   turn: "w" | "b";
 }
 
-// ── Evaluation result ───────────────────────────────────────────────
 interface EvalLine {
   move: string;
   score: number;
-  pv: string[]; // full UCI move sequence from this position (up to 8 moves)
+  pv: string[];
 }
 
 interface EvalResult {
@@ -93,34 +83,23 @@ interface EvalResult {
   lines: EvalLine[];
 }
 
-// ── Cluster / env config ─────────────────────────────────────────────
-// Overridden on the Oracle cluster via Docker env vars.
-// ENGINE_MODE=native  → spawn the system `stockfish` binary (5-10x faster, use on cluster)
-// ENGINE_MODE=wasm    → use npm WASM package (default, works anywhere)
 const ENGINE_MODE = (process.env.ENGINE_MODE ?? "wasm") as "native" | "wasm";
-// Default to 1 thread so multiple worker jobs/containers can scale without oversubscribing CPU.
-// Override via env: STOCKFISH_THREADS=N
 const STOCKFISH_THREADS = Math.max(1, Number(process.env.STOCKFISH_THREADS ?? "1"));
-// Keep hash modest per-engine so running multiple workers stays practical.
-// Override via env: STOCKFISH_HASH_MB=N
 const STOCKFISH_HASH_MB = Math.max(64, Number(process.env.STOCKFISH_HASH_MB ?? "512"));
 const STOCKFISH_PATH = process.env.STOCKFISH_PATH ?? "/usr/games/stockfish";
-// Legacy env keeps backward compatibility: when set, it drives both scan and validation phases.
 const LEGACY_STOCKFISH_MOVETIME_MS = process.env.STOCKFISH_MOVETIME_MS
   ? Number(process.env.STOCKFISH_MOVETIME_MS)
   : null;
-// Fast scan over every position.
 const STOCKFISH_SCAN_MOVETIME_MS = Math.max(
   0,
   Number(process.env.STOCKFISH_SCAN_MOVETIME_MS ?? LEGACY_STOCKFISH_MOVETIME_MS ?? "700")
 );
-// Deeper re-check only on puzzle candidates.
 const STOCKFISH_VALIDATION_MOVETIME_MS = Math.max(
   0,
   Number(
     process.env.STOCKFISH_VALIDATION_MOVETIME_MS ??
-    LEGACY_STOCKFISH_MOVETIME_MS ??
-    "1400"
+      LEGACY_STOCKFISH_MOVETIME_MS ??
+      "1400"
   )
 );
 const ENV_DEPTH = process.env.ANALYSIS_DEPTH ? Number(process.env.ANALYSIS_DEPTH) : null;
@@ -152,39 +131,18 @@ const PUZZLE_PRACTICE_MIN_WIN_CHANCE_LOSS = Math.min(
 const MATE_SCORE = 100_000;
 const MATE_THRESHOLD = 90_000;
 
-// ── Save native fetch before Stockfish ASM can nullify it ──────────
-// The Stockfish emscripten ASM module sets globalThis.fetch = null in
-// Node.js environments. We save and restore it after initialization.
 const _nativeFetch: typeof fetch | undefined =
   typeof globalThis.fetch === "function"
     ? globalThis.fetch.bind(globalThis)
     : undefined;
 
-// ── ECO opening book (local JSON, no network required) ─────────────
-// Maps 4-part FEN (position + turn + castling + en-passant) → { eco, name }.
-// Built from src/lib/ecoBook.json at startup — O(1) lookup thereafter.
-interface EcoEntry { eco: string; name: string }
-const _ecoMap = new Map<string, EcoEntry>();
-try {
-  const ecoPath = resolve(process.cwd(), "src/lib/ecoBook.json");
-  const raw = JSON.parse(readFileSync(ecoPath, "utf-8")) as Record<string, EcoEntry>;
-  for (const [fen, entry] of Object.entries(raw)) {
-    const key = fen.split(" ").slice(0, 4).join(" ");
-    if (!_ecoMap.has(key)) _ecoMap.set(key, entry); // first entry wins on collision
-  }
-  console.log(`[worker] ECO book loaded: ${_ecoMap.size} positions`);
-} catch {
-  console.warn("[worker] Could not load ecoBook.json — book classification disabled");
-}
-
-// ── Redis connection ────────────────────────────────────────────────
 function createWorkerRedis(): IORedis {
   const redisUrl = process.env.REDIS_URL?.trim();
   const tls = process.env.REDIS_TLS === "true" ? {} : undefined;
 
   if (redisUrl) {
     return new IORedis(redisUrl, {
-      maxRetriesPerRequest: null, // required by BullMQ
+      maxRetriesPerRequest: null,
       ...(tls ? { tls } : {}),
     });
   }
@@ -193,7 +151,7 @@ function createWorkerRedis(): IORedis {
     host: process.env.REDIS_HOST ?? "127.0.0.1",
     port: Number(process.env.REDIS_PORT ?? 6379),
     password: process.env.REDIS_PASSWORD,
-    maxRetriesPerRequest: null, // required by BullMQ
+    maxRetriesPerRequest: null,
     ...(tls ? { tls } : {}),
   });
 }
@@ -208,9 +166,6 @@ async function setGameStatus(gameId: string, status: GameStatus): Promise<void> 
   }
 }
 
-// functions winChances and classifyMove have been removed and imported from @/lib/analysis.
-// Convert a UCI PV sequence to SAN, stopping at the first illegal move.
-// ─────────────────────────────────────────────────────────────────────────────
 function pvToSan(fen: string, pvUci: string[]): string[] {
   const chess = new Chess(fen);
   const sans: string[] = [];
@@ -230,11 +185,6 @@ function pvToSan(fen: string, pvUci: string[]): string[] {
   return sans;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// validatePuzzleLine: Re-evaluates a PV line to ensure it forms a strict puzzle.
-// - Player moves MUST be the only winning reply (gap > minGapCp)
-// - Opponent moves must match the engine's best defense.
-// ─────────────────────────────────────────────────────────────────────────────
 async function validatePuzzleLine(
   engine: StockfishEngine,
   initialFen: string,
@@ -249,82 +199,59 @@ async function validatePuzzleLine(
 
   for (let i = 0; i < pvUci.length; i++) {
     const moveUci = pvUci[i];
-    const isPlayerTurn = (i % 2 === 0);
+    const isPlayerTurn = i % 2 === 0;
     const currentFen = chess.fen();
     try {
       const legalMoveCount = countLegalMoves(currentFen);
-      const ev = i === 0 && rootEval
-        ? rootEval
-        : await evaluatePosition(
-          engine,
-          currentFen,
-          engineDepth,
-          validationMultiPv,
-          STOCKFISH_VALIDATION_MOVETIME_MS
-        );
+      const ev =
+        i === 0 && rootEval
+          ? rootEval
+          : await evaluatePosition(
+              engine,
+              currentFen,
+              engineDepth,
+              validationMultiPv,
+              STOCKFISH_VALIDATION_MOVETIME_MS
+            );
 
-      // If the engine no longer likes this move, the sequence is unstable.
-      if (ev.best.move !== moveUci) {
-        break;
-      }
+      if (ev.best.move !== moveUci) break;
 
-      // Only the player's moves need to be "forced" (only winning move).
-      // The opponent just plays the best defense.
       if (isPlayerTurn) {
         if (legalMoveCount > 1 && ev.lines.length < 2 && !isWinningMateScore(ev.best.score)) {
           break;
         }
-
         const alternativeLines = ev.lines.slice(1);
         const bestAlternative = alternativeLines[0] ?? null;
         const gap = bestAlternative ? ev.best.score - bestAlternative.score : MATE_SCORE;
-        const ambiguousMate = isWinningMateScore(ev.best.score) && alternativeLines.some((line) => isWinningMateScore(line.score));
-        if (gap < minGapCp || ambiguousMate) {
-          break; // Alternative is too good (or also mating).
-        }
+        const ambiguousMate =
+          isWinningMateScore(ev.best.score) &&
+          alternativeLines.some((line) => isWinningMateScore(line.score));
+        if (gap < minGapCp || ambiguousMate) break;
       }
     } catch {
-      break; // Stop extending the puzzle on engine error
+      break;
     }
 
     try {
       const m = chess.move({
         from: moveUci.slice(0, 2),
         to: moveUci.slice(2, 4),
-        promotion: moveUci.length > 4 ? moveUci[4] : undefined
+        promotion: moveUci.length > 4 ? moveUci[4] : undefined,
       });
       if (!m) break;
     } catch {
       break;
     }
-    
+
     validUci.push(moveUci);
   }
 
-  // Ensure the puzzle ends on a player's move so they complete a tactic.
-  // i=0 is player, i=1 is opponent. Length 1 = player only (odd).
-  // Length 2 = player then opponent (even) -> we pop it so it ends on player.
-  if (validUci.length % 2 === 0) {
-    validUci.pop();
-  }
-
-  // Single-move puzzles are allowed as long as the root move passed the
-  // strict uniqueness/drop checks above. This better fits "learn from your
-  // mistake" moments that hinge on one tactical shot or one winning resource.
-  if (validUci.length < 1) {
-    return [];
-  }
-
+  if (validUci.length % 2 === 0) validUci.pop();
+  if (validUci.length < 1) return [];
   return validUci;
 }
 
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Spawn the system `stockfish` binary as a child process.
-// Output lines are delivered to engine.listener one at a time.
-// ─────────────────────────────────────────────────────────────────────────────
 function spawnNativeEngine(): StockfishEngine {
-  // Use an explicit binary path so we never hit node_modules/.bin/stockfish (WASM wrapper).
   const proc = spawn(STOCKFISH_PATH);
   let buf = "";
 
@@ -340,7 +267,7 @@ function spawnNativeEngine(): StockfishEngine {
   proc.stdout.on("data", (chunk: Buffer) => {
     buf += chunk.toString();
     const lines = buf.split("\n");
-    buf = lines.pop() ?? ""; // keep incomplete last line
+    buf = lines.pop() ?? "";
     for (const line of lines) {
       const trimmed = line.trim();
       if (trimmed) engine.listener?.(trimmed);
@@ -351,34 +278,17 @@ function spawnNativeEngine(): StockfishEngine {
     console.warn("[worker][stockfish stderr]", d.toString().trim())
   );
 
-  proc.on("exit", (code) =>
-    console.log(`[worker] Stockfish process exited with code ${code}`)
-  );
-
   return engine;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Stockfish init — one engine per job
-// ─────────────────────────────────────────────────────────────────────────────
 async function initStockfish(): Promise<StockfishEngine> {
   let engine: StockfishEngine;
 
   if (ENGINE_MODE === "native") {
-    // Native binary — fastest, use on the Oracle cluster after `apt install stockfish`
-    console.log(
-      `[worker] Stockfish: native binary, threads=${STOCKFISH_THREADS} hash=${STOCKFISH_HASH_MB}MB scan=${STOCKFISH_SCAN_MOVETIME_MS}ms validate=${STOCKFISH_VALIDATION_MOVETIME_MS}ms drop=${PUZZLE_MIN_EVAL_DROP_CP}cp gap=${PUZZLE_MIN_SOLUTION_GAP_CP}cp`
-    );
     engine = spawnNativeEngine();
   } else {
-    // WASM fallback — works anywhere without installing anything
     const engineVariant = STOCKFISH_THREADS > 1 ? "full" : "lite-single";
-    console.log(
-      `[worker] Stockfish: WASM/${engineVariant} threads=${STOCKFISH_THREADS} hash=${STOCKFISH_HASH_MB}MB scan=${STOCKFISH_SCAN_MOVETIME_MS}ms validate=${STOCKFISH_VALIDATION_MOVETIME_MS}ms drop=${PUZZLE_MIN_EVAL_DROP_CP}cp gap=${PUZZLE_MIN_SOLUTION_GAP_CP}cp`
-    );
     engine = await initEngine(engineVariant);
-
-    // Restore fetch if Stockfish ASM nullified it
     if (_nativeFetch && typeof globalThis.fetch !== "function") {
       Object.defineProperty(globalThis, "fetch", {
         value: _nativeFetch,
@@ -391,7 +301,10 @@ async function initStockfish(): Promise<StockfishEngine> {
   await new Promise<void>((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error("Stockfish uciok timeout")), 30_000);
     engine.listener = (line: string) => {
-      if (line === "uciok") { clearTimeout(timeout); resolve(); }
+      if (line === "uciok") {
+        clearTimeout(timeout);
+        resolve();
+      }
     };
     engine.sendCommand("uci");
   });
@@ -403,7 +316,10 @@ async function initStockfish(): Promise<StockfishEngine> {
   await new Promise<void>((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error("Stockfish readyok timeout")), 30_000);
     engine.listener = (line: string) => {
-      if (line === "readyok") { clearTimeout(timeout); resolve(); }
+      if (line === "readyok") {
+        clearTimeout(timeout);
+        resolve();
+      }
     };
     engine.sendCommand("isready");
   });
@@ -424,22 +340,11 @@ function getTerminalEval(fen: string): EvalResult | null {
   try {
     const chess = new Chess(fen);
     if (!chess.isGameOver()) return null;
-
     const score = chess.isCheckmate() ? -MATE_SCORE : 0;
     return {
-      best: {
-        move: "",
-        score,
-        pv: [],
-      },
+      best: { move: "", score, pv: [] },
       second: null,
-      lines: [
-        {
-          move: "",
-          score,
-          pv: [],
-        },
-      ],
+      lines: [{ move: "", score, pv: [] }],
     };
   } catch {
     return null;
@@ -470,8 +375,7 @@ function applyUciMoveToFen(fen: string, uciMove: string): string | null {
       to: uciMove.slice(2, 4),
       promotion: uciMove.length > 4 ? uciMove[4] : undefined,
     });
-    if (!moved) return null;
-    return chess.fen();
+    return moved ? chess.fen() : null;
   } catch {
     return null;
   }
@@ -492,7 +396,11 @@ function hasAlternativeWinningMate(evalBefore: EvalResult): boolean {
   return evalBefore.lines.slice(1).some((line) => isWinningMateScore(line.score));
 }
 
-function isOnlyMoveOrMate(evalBefore: EvalResult, minSolutionGap: number, legalMoveCount?: number): boolean {
+function isOnlyMoveOrMate(
+  evalBefore: EvalResult,
+  minSolutionGap: number,
+  legalMoveCount?: number
+): boolean {
   const bestIsWinningMate = isWinningMateScore(evalBefore.best.score);
   const alternativeLines = evalBefore.lines.slice(1);
 
@@ -506,11 +414,12 @@ function isOnlyMoveOrMate(evalBefore: EvalResult, minSolutionGap: number, legalM
   }
 
   const secondIsWinningMate = alternativeLines.some((line) => isWinningMateScore(line.score));
-
-  // Two winning mates means the move is not uniquely forced enough for training.
   if (bestIsWinningMate && secondIsWinningMate) return false;
 
-  return isMateScore(evalBefore.best.score) || getSolutionGapCp(evalBefore, legalMoveCount) >= minSolutionGap;
+  return (
+    isMateScore(evalBefore.best.score) ||
+    getSolutionGapCp(evalBefore, legalMoveCount) >= minSolutionGap
+  );
 }
 
 function isClearPracticeBestMove(
@@ -521,7 +430,6 @@ function isClearPracticeBestMove(
   if (isWinningMateScore(evalBefore.best.score)) {
     return !hasAlternativeWinningMate(evalBefore);
   }
-
   return getSolutionGapCp(evalBefore, legalMoveCount) >= minSolutionGap;
 }
 
@@ -557,16 +465,12 @@ async function revalidateCandidateEvals(
   return { evalBefore, evalAfter, legalMoveCount };
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// evaluatePosition — runs Stockfish MultiPV analysis on a FEN
-// Returns top-2 moves with scores (side-to-move perspective).
-// ─────────────────────────────────────────────────────────────────────────────
 async function evaluatePosition(
   engine: StockfishEngine,
   fen: string,
   depth: number,
   multiPv: number,
-  movetimeMs = 0  // when > 0, use movetime instead of depth (cluster mode)
+  movetimeMs = 0
 ): Promise<EvalResult> {
   const terminalEval = getTerminalEval(fen);
   if (terminalEval) return terminalEval;
@@ -583,9 +487,7 @@ async function evaluatePosition(
     engine.listener = (line: string) => {
       if (line === "readyok") {
         engine.sendCommand(`position fen ${fen}`);
-        const goCmd = movetimeMs > 0
-          ? `go movetime ${movetimeMs}`
-          : `go depth ${depth}`;
+        const goCmd = movetimeMs > 0 ? `go movetime ${movetimeMs}` : `go depth ${depth}`;
         engine.sendCommand(goCmd);
         return;
       }
@@ -608,7 +510,6 @@ async function evaluatePosition(
         }
         if (score === null) return;
 
-        // Capture full PV line (up to 8 moves for refutation storage)
         const pvMatch = line.match(/\bpv (.+)$/);
         if (!pvMatch) return;
         const pv = pvMatch[1].trim().split(/\s+/).filter(Boolean).slice(0, 8);
@@ -629,7 +530,10 @@ async function evaluatePosition(
           .sort((left, right) => left[0] - right[0])
           .map(([, value]) => value);
         const best = lines[0];
-        if (!best) { reject(new Error("Missing pvBest[1]")); return; }
+        if (!best) {
+          reject(new Error("Missing pvBest[1]"));
+          return;
+        }
         resolve({ best, second: lines[1] ?? null, lines });
       }
     };
@@ -639,14 +543,9 @@ async function evaluatePosition(
   });
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// parsePgn — replay a PGN and return positions + sentinel final position.
-// positions[i].fen = FEN BEFORE move i
-// positions[N].fen = FEN AFTER last move (sentinel, movePlayed = "")
-// ─────────────────────────────────────────────────────────────────────────────
 function parsePgn(pgn: string): Position[] {
   const chess = new Chess();
-  chess.loadPgn(pgn);
+  chess.loadPgn(pgn, { strict: false });
   const history = chess.history({ verbose: true });
   const positions: Position[] = [];
   const replay = new Chess();
@@ -662,7 +561,6 @@ function parsePgn(pgn: string): Position[] {
     replay.move(move.san);
   }
 
-  // Sentinel: FEN after the last move (needed to evaluate winAfter for the last move)
   positions.push({
     fen: replay.fen(),
     movePlayed: "",
@@ -674,12 +572,27 @@ function parsePgn(pgn: string): Position[] {
   return positions;
 }
 
+function uciToSanSafe(fen: string, uciMove: string): string {
+  try {
+    const chess = new Chess(fen);
+    const result = chess.move({
+      from: uciMove.slice(0, 2),
+      to: uciMove.slice(2, 4),
+      promotion: uciMove.length > 4 ? uciMove[4] : undefined,
+    });
+    return result ? result.san : uciMove;
+  } catch {
+    return uciMove;
+  }
+}
+
 function uciToSan(fen: string, uciMove: string): string {
   const chess = new Chess(fen);
-  const from = uciMove.slice(0, 2);
-  const to = uciMove.slice(2, 4);
-  const promotion = uciMove.length > 4 ? uciMove[4] : undefined;
-  const result = chess.move({ from, to, promotion });
+  const result = chess.move({
+    from: uciMove.slice(0, 2),
+    to: uciMove.slice(2, 4),
+    promotion: uciMove.length > 4 ? uciMove[4] : undefined,
+  });
   if (!result) throw new Error(`Invalid UCI move ${uciMove} in position ${fen}`);
   return result.san;
 }
@@ -707,13 +620,7 @@ function isPuzzleCandidate(params: {
   const bestScore = evalBefore.best.score;
   const bestIsWinningMate = isMateScore(bestScore) && bestScore > 0;
 
-  // Keep strict puzzles feeling like real training decisions.
-  // If there are only one or two legal moves and it is not a mating shot,
-  // the moment is usually better framed as a practical correction instead.
-  if (!bestIsWinningMate && legalMoveCount !== undefined && legalMoveCount < 3) {
-    return false;
-  }
-
+  if (!bestIsWinningMate && legalMoveCount !== undefined && legalMoveCount < 3) return false;
   if (!isOnlyMoveOrMate(evalBefore, minSolutionGap, legalMoveCount)) return false;
 
   const playedScore = getPlayedScoreCp(evalAfter);
@@ -723,18 +630,8 @@ function isPuzzleCandidate(params: {
   const playedStillWinningMate = isMateScore(playedScore) && playedScore > 0;
   const missedWinningMate = bestIsWinningMate && !playedStillWinningMate;
 
-  // Keep some defensive/comeback puzzles out when the position was already dead,
-  // but always keep tactical mates and self-mates.
-  if (
-    winBefore < minWinChance &&
-    !bestIsWinningMate &&
-    !playedIsLosingMate
-  ) {
-    return false;
-  }
-
+  if (winBefore < minWinChance && !bestIsWinningMate && !playedIsLosingMate) return false;
   if (missedWinningMate || playedIsLosingMate) return true;
-
   return evalDropCp >= minEvalDrop;
 }
 
@@ -746,15 +643,7 @@ function isPracticeCandidate(params: {
   minWinChanceLoss: number;
   legalMoveCount?: number;
 }): boolean {
-  const {
-    evalBefore,
-    evalAfter,
-    minEvalDrop,
-    minSolutionGap,
-    minWinChanceLoss,
-    legalMoveCount,
-  } = params;
-
+  const { evalBefore, evalAfter, minEvalDrop, minSolutionGap, minWinChanceLoss, legalMoveCount } = params;
   if (!isClearPracticeBestMove(evalBefore, minSolutionGap, legalMoveCount)) return false;
 
   const bestScore = evalBefore.best.score;
@@ -768,13 +657,24 @@ function isPracticeCandidate(params: {
   const missedWinningMate = bestIsWinningMate && !playedStillWinningMate;
 
   if (missedWinningMate || playedIsLosingMate) return true;
-
   return evalDropCp >= minEvalDrop && winChanceLoss >= minWinChanceLoss;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Worker
-// ─────────────────────────────────────────────────────────────────────────────
+function emptyCounts(): GameClassificationCounts {
+  return {
+    brilliant: 0,
+    great: 0,
+    best: 0,
+    excellent: 0,
+    good: 0,
+    inaccuracy: 0,
+    mistake: 0,
+    blunder: 0,
+    miss: 0,
+    book: 0,
+  };
+}
+
 const worker = new Worker<AnalyzeGameJobData, AnalyzeGameJobResult>(
   ANALYZE_QUEUE_NAME,
   async (job: Job<AnalyzeGameJobData>) => {
@@ -787,14 +687,11 @@ const worker = new Worker<AnalyzeGameJobData, AnalyzeGameJobResult>(
     let puzzlesValidated = 0;
 
     try {
-      // ── Step 1: Parse PGN ────────────────────────────────────────────────
       const positions = parsePgn(decodePgn(pgn));
-      const moveCount = positions.length - 1; // last entry is the sentinel
-      console.log(`[worker] ${moveCount} moves to evaluate for game ${gameId}`);
+      const moveCount = positions.length - 1;
+      const detectedOpening = detectOpeningFromPositions(positions.map((p) => p.fen));
 
-      // ── Step 2: Init Stockfish ──────────────────────────────────────────
       engine = await initStockfish();
-      console.log(`[worker] Stockfish ready for game ${gameId}`);
 
       const config = {
         ...DEFAULT_VALIDATOR_CONFIG,
@@ -804,21 +701,10 @@ const worker = new Worker<AnalyzeGameJobData, AnalyzeGameJobResult>(
       };
       const playerTurn = playerColor === "white" ? "w" : "b";
 
-      // ── Step 3: Pre-evaluate ALL N+1 positions in one linear pass ───────
-      //
-      // Key insight: allEvals[i] = eval of positions[i].fen (before move i)
-      //              allEvals[N] = eval of the sentinel FEN (after last move)
-      //
-      // For move i:
-      //   evalBefore = allEvals[i]    (side-to-move = positions[i].turn)
-      //   evalAfter  = allEvals[i+1]  (opponent to move → negate for player perspective)
-      //
-      // This gives us N+1 evals for N moves instead of 2N.
       const allEvals: (EvalResult | null)[] = new Array(positions.length).fill(null);
 
       for (let i = 0; i < positions.length; i++) {
-        // Report progress 0-80% during eval pass
-        await job.updateProgress(Math.round((i / positions.length) * 80));
+        await job.updateProgress(Math.round((i / Math.max(1, positions.length)) * 80));
         try {
           allEvals[i] = await evaluatePosition(
             engine,
@@ -835,29 +721,88 @@ const worker = new Worker<AnalyzeGameJobData, AnalyzeGameJobResult>(
         }
       }
 
-      // ── Step 4: Classify each move & store puzzles ────────
+      // Preserve user SRS/FSRS progress if this game is being re-analyzed
+      const preservedProgress = await snapshotPuzzleProgressForGame(gameId, userId);
+      await deletePuzzlesForGame(gameId, userId);
+
+      const storedAnnotations: StoredMoveAnnotation[] = [];
+      const whiteCounts = emptyCounts();
+      const blackCounts = emptyCounts();
+      let whiteAccSum = 0;
+      let whiteAccMoves = 0;
+      let blackAccSum = 0;
+      let blackAccMoves = 0;
+
       for (let i = 0; i < moveCount; i++) {
         const pos = positions[i];
+        const nextPos = positions[i + 1];
         const evalBefore = allEvals[i];
         const evalAfter = allEvals[i + 1];
 
-        if (!evalBefore || !evalAfter || !pos.movePlayed) continue;
+        if (!evalBefore || !evalAfter || !pos.movePlayed || !nextPos) continue;
 
-        // Convert scores to White's POV for classifyMove
         const prevScoreWhite = pos.turn === "w" ? evalBefore.best.score : -evalBefore.best.score;
         const turnAfter = pos.turn === "w" ? "b" : "w";
         const currentScoreWhite = turnAfter === "w" ? evalAfter.best.score : -evalAfter.best.score;
+        const secondScoreWhite = evalBefore.second
+          ? pos.turn === "w"
+            ? evalBefore.second.score
+            : -evalBefore.second.score
+          : undefined;
 
         const uciMove = pos.movePlayed;
         const legalMoveCount = countLegalMoves(pos.fen);
-        // Forced positions (<=1 legal move) are not useful puzzle prompts.
-        if (legalMoveCount <= 1) continue;
-        const sacrifice = (legalMoveCount !== 1 && uciMove)
-          ? isSacrificeMove(pos.fen, uciMove)
-          : false;
-        const baseClass = classifyMove(prevScoreWhite, currentScoreWhite, pos.turn, sacrifice, legalMoveCount);
 
-        // ── Step 5: Create SRS puzzles (player turns only) ───────────────
+        const reviewedClass =
+          classifyReviewedMove({
+            parentFen: pos.fen,
+            currentFen: nextPos.fen,
+            playedUci: uciMove,
+            previous: {
+              fen: pos.fen,
+              score: prevScoreWhite,
+              depth: config.analysisDepth,
+              topMove: evalBefore.best.move,
+              secondScore: secondScoreWhite,
+            },
+            current: {
+              fen: nextPos.fen,
+              score: currentScoreWhite,
+              depth: config.analysisDepth,
+              topMove: evalAfter.best.move,
+            },
+          }) ?? "good";
+
+        const moveAcc = Math.max(
+          0,
+          Math.min(100, getMoveAccuracyFromScores(prevScoreWhite, currentScoreWhite, pos.turn))
+        );
+
+        const clsKey = reviewedClass as keyof GameClassificationCounts;
+        if (pos.turn === "w") {
+          if (clsKey in whiteCounts) whiteCounts[clsKey]++;
+          whiteAccSum += moveAcc;
+          whiteAccMoves++;
+        } else {
+          if (clsKey in blackCounts) blackCounts[clsKey]++;
+          blackAccSum += moveAcc;
+          blackAccMoves++;
+        }
+
+        storedAnnotations.push({
+          ply: i + 1,
+          san: pos.san,
+          uci: uciMove,
+          turn: pos.turn,
+          scoreWhite: currentScoreWhite,
+          bestUci: evalBefore.best.move || undefined,
+          bestSan: evalBefore.best.move ? uciToSanSafe(pos.fen, evalBefore.best.move) : undefined,
+          secondScoreWhite,
+          classification: reviewedClass as MoveClassification,
+          accuracy: Math.round(moveAcc * 10) / 10,
+        });
+
+        if (legalMoveCount <= 1) continue;
         if (pos.turn !== playerTurn) continue;
 
         const isStrictScanCandidate = isPuzzleCandidate({
@@ -887,6 +832,7 @@ const worker = new Worker<AnalyzeGameJobData, AnalyzeGameJobResult>(
         let validatedAfter: EvalResult;
         let validatedLegalMoveCount = legalMoveCount;
         let trainingKind: PuzzleTrainingKind | null = null;
+
         try {
           const deepValidation = await revalidateCandidateEvals(
             engine,
@@ -957,14 +903,28 @@ const worker = new Worker<AnalyzeGameJobData, AnalyzeGameJobResult>(
 
           if (!trainingKind) continue;
         } catch (err) {
-          console.warn(`[worker] uciToSan failed at ply ${i + 1}:`, err instanceof Error ? err.message : err);
+          console.warn(
+            `[worker] validation failed at ply ${i + 1}:`,
+            err instanceof Error ? err.message : err
+          );
           continue;
         }
 
         const phase = detectPhase(pos.fen, pos.moveNumber);
         const validatedPlayedScore = getPlayedScoreCp(validatedAfter);
         const evalDrop = Math.max(0, Math.round(validatedBefore.best.score - validatedPlayedScore));
-        const winChanceLoss = getWinChanceLoss(validatedBefore.best.score, validatedPlayedScore);
+
+        const motifs = detectPuzzleMotifs({
+          fen: pos.fen,
+          solutionMove,
+          solutionLineUci,
+          evalBefore: Math.round(validatedBefore.best.score),
+          evalSecondBest: validatedBefore.second?.score ?? null,
+          phase,
+        });
+
+        const progressKey = `${pos.fen}|${pos.movePlayed}|${solutionMove}`;
+        const prevProgress = preservedProgress.get(progressKey);
 
         const puzzle: Omit<Puzzle, "id" | "created_at"> = {
           game_id: gameId,
@@ -975,9 +935,8 @@ const worker = new Worker<AnalyzeGameJobData, AnalyzeGameJobResult>(
           solution_san: solutionSan,
           solution_line_uci: solutionLineUci,
           solution_line_san: solutionLineSan,
-          is_brilliant: false,
+          is_brilliant: motifs.includes("sacrifice") && evalDrop >= 200,
           training_kind: trainingKind,
-
           eval_before: Math.round(validatedBefore.best.score),
           eval_after: Math.round(validatedPlayedScore),
           eval_best: validatedBefore.best.score,
@@ -986,12 +945,23 @@ const worker = new Worker<AnalyzeGameJobData, AnalyzeGameJobResult>(
           move_number: pos.moveNumber,
           player_color: playerColor,
           phase,
+          opening_eco: detectedOpening?.eco ?? null,
+          opening_name: detectedOpening?.name ?? null,
+          motifs,
           status: "pending",
-          times_seen: 0,
-          times_correct: 0,
-          srs_due_at: null,
-          srs_ease: 2.5,
-          last_reviewed_at: null,
+          times_seen: prevProgress?.times_seen ?? 0,
+          times_correct: prevProgress?.times_correct ?? 0,
+          srs_due_at: prevProgress?.srs_due_at ?? null,
+          srs_ease: prevProgress?.srs_ease ?? 2.5,
+          last_reviewed_at: prevProgress?.last_reviewed_at ?? null,
+          fsrs_state: prevProgress?.fsrs_state,
+          fsrs_stability: prevProgress?.fsrs_stability,
+          fsrs_difficulty: prevProgress?.fsrs_difficulty,
+          fsrs_elapsed_days: prevProgress?.fsrs_elapsed_days,
+          fsrs_scheduled_days: prevProgress?.fsrs_scheduled_days,
+          fsrs_reps: prevProgress?.fsrs_reps,
+          fsrs_lapses: prevProgress?.fsrs_lapses,
+          fsrs_learning_steps: prevProgress?.fsrs_learning_steps,
         };
 
         puzzlesFound++;
@@ -999,27 +969,38 @@ const worker = new Worker<AnalyzeGameJobData, AnalyzeGameJobResult>(
         try {
           await insertPuzzle(puzzle);
           puzzlesValidated++;
-          console.log(
-            `[worker] ${trainingKind} puzzle at ply ${i + 1} (class=${baseClass}, drop=${evalDrop}, gap=${getSolutionGapCp(validatedBefore, validatedLegalMoveCount)}, loss=${winChanceLoss.toFixed(3)})`
-          );
         } catch (insertErr) {
-          console.error(
-            `[worker] Puzzle insert failed at ply ${i + 1}:`,
-            insertErr
-          );
+          console.error(`[worker] Puzzle insert failed at ply ${i + 1}:`, insertErr);
         }
       }
+
+      const whiteAccuracy =
+        whiteAccMoves > 0 ? Math.round((whiteAccSum / whiteAccMoves) * 10) / 10 : null;
+      const blackAccuracy =
+        blackAccMoves > 0 ? Math.round((blackAccSum / blackAccMoves) * 10) / 10 : null;
+
+      const summary: GameAnalysisSummary = {
+        whiteAccuracy: whiteAccuracy ?? 0,
+        blackAccuracy: blackAccuracy ?? 0,
+        whiteCounts,
+        blackCounts,
+        totalMoves: moveCount,
+      };
+
+      await saveGameAnalysis({
+        gameId,
+        openingEco: detectedOpening?.eco ?? null,
+        openingName: detectedOpening?.name ?? null,
+        whiteAccuracy,
+        blackAccuracy,
+        analysisSummary: summary,
+        annotations: storedAnnotations,
+      });
 
       await setGameStatus(gameId, "analyzed");
       await job.updateProgress(100);
 
-      console.log(
-        `[worker] Job ${job.id} complete — ` +
-        `${puzzlesFound} puzzles found, ${puzzlesValidated} stored`
-      );
-
       return { gameId, puzzlesFound, puzzlesValidated };
-
     } catch (err) {
       await setGameStatus(gameId, "failed");
       throw err;
@@ -1036,11 +1017,9 @@ const worker = new Worker<AnalyzeGameJobData, AnalyzeGameJobResult>(
   }
 );
 
-// ── Lifecycle events ──────────────────────────────────────────────
 worker.on("completed", (job, result: AnalyzeGameJobResult) => {
   console.log(
-    `[worker] ✓ Job ${job.id} | game ${result.gameId} | ` +
-    `${result.puzzlesFound} found / ${result.puzzlesValidated} validated`
+    `[worker] ✓ Job ${job.id} | game ${result.gameId} | ${result.puzzlesFound} found / ${result.puzzlesValidated} stored`
   );
 });
 
@@ -1053,9 +1032,8 @@ worker.on("error", (err) => {
   console.error("[worker] Redis/BullMQ error:", err.message);
 });
 
-// ── Auto-sync: import new games for all users on a 1h cadence ─────────────
 startAutoSync();
 
 console.log(
-  `[worker] Started — listening on queue "${ANALYZE_QUEUE_NAME}" with concurrency=${WORKER_CONCURRENCY}, threads=${STOCKFISH_THREADS}, hash=${STOCKFISH_HASH_MB}MB, scan=${STOCKFISH_SCAN_MOVETIME_MS}ms, validate=${STOCKFISH_VALIDATION_MOVETIME_MS}ms, drop=${PUZZLE_MIN_EVAL_DROP_CP}cp, gap=${PUZZLE_MIN_SOLUTION_GAP_CP}cp`
+  `[worker] Started — queue="${ANALYZE_QUEUE_NAME}" concurrency=${WORKER_CONCURRENCY} threads=${STOCKFISH_THREADS} hash=${STOCKFISH_HASH_MB}MB`
 );

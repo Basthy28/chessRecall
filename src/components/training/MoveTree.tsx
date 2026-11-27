@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useMemo } from "react";
+import React, { useEffect, useRef } from "react";
 import type { MoveClassification } from "@/lib/analysis";
 
 export interface UnifiedNode {
@@ -70,7 +70,7 @@ const renderTree = (
       }
     : {};
 
-  let mainContent: React.ReactNode[] = [];
+  const mainContent: React.ReactNode[] = [];
 
   for (let i = 0; i < mainContinuation.length; i++) {
     const node = mainContinuation[i];

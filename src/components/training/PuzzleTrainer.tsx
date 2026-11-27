@@ -1,16 +1,32 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import type { Key } from "chessground/types";
 import type { DrawShape } from "chessground/draw";
-import ChessBoard from "@/components/board/ChessBoard";
+import {
+  CheckCircle2,
+  Filter,
+  Flame,
+  Lightbulb,
+  RotateCcw,
+  SkipForward,
+} from "lucide-react";
+import ChessBoard, { type MoveAnnotationOverlay } from "@/components/board/ChessBoard";
 import { getClientAuthHeaders } from "@/lib/supabase";
-import type { Puzzle, PuzzleProgressStats, PuzzleTrainingMode } from "@/types";
-import type { MoveAnnotationOverlay } from "@/components/board/ChessBoard";
 import { useLiveAnalysis } from "@/hooks/useLiveAnalysis";
 import { classifyMove } from "@/lib/analysis";
 import { useAuth } from "@/hooks/useAuth";
+import { MOTIF_META } from "@/lib/motifs";
+import { playChessSound, usePreferences } from "@/lib/preferences";
+import type {
+  FsrsRatingChoice,
+  Puzzle,
+  PuzzlePhase,
+  PuzzleProgressStats,
+  PuzzleTrainingKind,
+  PuzzleTrainingMode,
+} from "@/types";
 import {
   formatDueLabel,
   getPuzzleReason,
@@ -23,17 +39,14 @@ import {
   PuzzleRouteList,
 } from "@/components/training/puzzle/puzzlePanels";
 
-// Helper: format centipawns as +1.23 / -0.45 / M3
 function formatEvalPt(score: number): string {
   if (Math.abs(score) >= 90_000) {
     const m = 100_000 - Math.abs(score);
     return `${score > 0 ? "+" : "-"}M${m}`;
   }
-  const val = score / 100;
-  return `${score > 0 ? "+" : ""}${val.toFixed(2)}`;
+  return `${score > 0 ? "+" : ""}${(score / 100).toFixed(2)}`;
 }
 
-type SrsChoice = "hard" | "good" | "easy";
 type PuzzleState = "solving" | "wrong" | "correct" | "rating";
 const PUZZLE_BATCH_LIMIT = 20;
 const TRAINING_MODE_STORAGE_KEY = "chessRecall:puzzleTrainingMode";
@@ -46,64 +59,66 @@ type PuzzleReviewTarget = {
   viewerColor?: "white" | "black";
 };
 
-// ── SRS button config ────────────────────────────────────────────────────────
-const SRS_BUTTONS: Array<{
-  key: SrsChoice;
+const FSRS_BUTTONS: Array<{
+  key: FsrsRatingChoice;
   label: string;
   shortcut: string;
   bg: string;
   color: string;
   border: string;
   hoverBg: string;
-  interval: string;
 }> = [
+  {
+    key: "again",
+    label: "Again",
+    shortcut: "1",
+    bg: "rgba(229,83,75,0.14)",
+    color: "var(--red)",
+    border: "rgba(229,83,75,0.35)",
+    hoverBg: "rgba(229,83,75,0.24)",
+  },
   {
     key: "hard",
     label: "Hard",
-    shortcut: "1",
-    bg: "rgba(200,120,50,0.15)",
+    shortcut: "2",
+    bg: "rgba(224,138,60,0.14)",
     color: "var(--orange)",
-    border: "rgba(200,120,50,0.35)",
-    hoverBg: "rgba(200,120,50,0.25)",
-    interval: "< 1 day",
+    border: "rgba(224,138,60,0.35)",
+    hoverBg: "rgba(224,138,60,0.24)",
   },
   {
     key: "good",
     label: "Good",
-    shortcut: "2",
-    bg: "rgba(134,166,102,0.15)",
+    shortcut: "3",
+    bg: "rgba(129,182,76,0.14)",
     color: "var(--green)",
-    border: "rgba(134,166,102,0.35)",
-    hoverBg: "rgba(134,166,102,0.25)",
-    interval: "~1 day+",
+    border: "rgba(129,182,76,0.35)",
+    hoverBg: "rgba(129,182,76,0.24)",
   },
   {
     key: "easy",
     label: "Easy",
-    shortcut: "3",
-    bg: "rgba(74,158,142,0.15)",
+    shortcut: "4",
+    bg: "rgba(69,169,150,0.14)",
     color: "var(--teal)",
-    border: "rgba(74,158,142,0.35)",
-    hoverBg: "rgba(74,158,142,0.25)",
-    interval: "~4 days+",
+    border: "rgba(69,169,150,0.35)",
+    hoverBg: "rgba(69,169,150,0.24)",
   },
 ];
 
-// ── Helper: UCI move → [orig, dest] tuple ─────────────────────────────────
 function uciToSquares(uci: string): [Key, Key] {
   return [uci.slice(0, 2) as Key, uci.slice(2, 4) as Key];
 }
 
-// ── Helper: apply UCI move to FEN, return new FEN ────────────────────────
 function applyUciMove(fen: string, uci: string): string | null {
   try {
     const chess = new Chess(fen);
-    const from = uci.slice(0, 2);
-    const to = uci.slice(2, 4);
-    const promotion = uci.length === 5 ? uci[4] : undefined;
-    const result = chess.move({ from, to, promotion: promotion as "q" | "r" | "b" | "n" | undefined });
-    if (!result) return null;
-    return chess.fen();
+    const result = chess.move({
+      from: uci.slice(0, 2),
+      to: uci.slice(2, 4),
+      promotion: uci.length === 5 ? (uci[4] as "q" | "r" | "b" | "n") : undefined,
+    });
+    return result ? chess.fen() : null;
   } catch {
     return null;
   }
@@ -123,37 +138,23 @@ function uciToSanSafe(fen: string, uci: string): string {
   }
 }
 
-// ── Phase display ────────────────────────────────────────────────────────────
 function phaseLabel(phase: string): string {
   switch (phase) {
-    case "opening": return "Opening";
-    case "middlegame": return "Middlegame";
-    case "endgame": return "Endgame";
-    default: return phase;
+    case "opening":
+      return "Opening";
+    case "middlegame":
+      return "Middlegame";
+    case "endgame":
+      return "Endgame";
+    default:
+      return phase;
   }
 }
 
 function getPuzzleSolutionLineUci(puzzle: Puzzle): string[] {
   const rawSolutionLine = (puzzle as Puzzle & { solution_line_uci?: unknown }).solution_line_uci;
-
   if (Array.isArray(rawSolutionLine) && rawSolutionLine.length > 0) {
-    return rawSolutionLine.map((value) => String(value)).filter(Boolean);
-  }
-  if (typeof rawSolutionLine === "string") {
-    const rawSolutionLineString: string = rawSolutionLine as string;
-    try {
-      const parsed = JSON.parse(rawSolutionLineString);
-      if (Array.isArray(parsed)) {
-        return parsed.map((value) => String(value)).filter(Boolean);
-      }
-    } catch {
-      const s = rawSolutionLineString.replace(/^{|}$/g, "");
-      const fallback = s
-        .split(",")
-        .map((value: string) => value.replace(/^"|"$/g, "").trim())
-        .filter(Boolean);
-      if (fallback.length > 0) return fallback;
-    }
+    return rawSolutionLine.map((v) => String(v)).filter(Boolean);
   }
   return puzzle.solution_move ? [puzzle.solution_move] : [];
 }
@@ -164,212 +165,71 @@ function getPuzzleReviewIndex(puzzle: Puzzle): number {
     : Math.max(0, puzzle.move_number * 2);
 }
 
-// ── Empty state ───────────────────────────────────────────────────────────────
-function NoPuzzlesState({
-  mode,
-  onModeChange,
-  onReload,
-  isCompactLayout,
-}: {
-  mode: PuzzleTrainingMode;
-  onModeChange: (mode: PuzzleTrainingMode) => void;
-  onReload: () => void;
-  isCompactLayout: boolean;
-}) {
-  return (
-    <div
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        alignItems: "center",
-        justifyContent: "center",
-        flex: 1,
-        gap: "16px",
-        padding: "40px 24px",
-        textAlign: "center",
-      }}
-    >
-      <div
-        style={{
-          width: "64px",
-          height: "64px",
-          borderRadius: "50%",
-          background: "var(--accent-dim)",
-          border: "1px solid rgba(192,160,96,0.2)",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-        }}
-      >
-        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <path d="M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z"/>
-          <path d="M12 6v6l4 2"/>
-        </svg>
-      </div>
-      <div>
-        <div style={{ fontSize: "16px", fontWeight: 700, color: "var(--text-primary)", marginBottom: "6px" }}>
-          No puzzles due!
-        </div>
-        <div style={{ fontSize: "13px", color: "var(--text-muted)", maxWidth: "280px" }}>
-          This mode is empty right now. You can switch to another training route or reload the next batch from your library.
-        </div>
-      </div>
-      <div style={{ width: "100%", maxWidth: "440px", display: "flex", flexDirection: "column", gap: "10px" }}>
-        <TrainingModeSelector mode={mode} onChange={onModeChange} compact={isCompactLayout} />
-        <button
-          type="button"
-          onClick={onReload}
-          style={{
-            padding: "10px 14px",
-            borderRadius: "8px",
-            border: "1px solid var(--border)",
-            background: "var(--bg-elevated)",
-            color: "var(--text-primary)",
-            cursor: "pointer",
-            fontSize: "13px",
-            fontFamily: "inherit",
-            fontWeight: 600,
-          }}
-        >
-          Reload current mode
-        </button>
-      </div>
-    </div>
-  );
+export interface PuzzleRequestedFilter {
+  mode?: PuzzleTrainingMode;
+  phase?: PuzzlePhase | "all";
+  motif?: string;
+  opening?: string;
+  color?: "white" | "black" | "all";
+  key: number;
 }
 
-function PuzzleRatingPanel({
-  hoveredSrs,
-  onHover,
-  onRate,
-  onRetry,
-  compact,
-}: {
-  hoveredSrs: number | null;
-  onHover: (index: number | null) => void;
-  onRate: (choice: SrsChoice) => void;
-  onRetry: () => void;
-  compact: boolean;
-}) {
-  return (
-    <div
-      style={{
-        width: "100%",
-        maxWidth: "min(900px, calc(100vh - 220px))",
-        display: "flex",
-        flexDirection: "column",
-        gap: "10px",
-        padding: compact ? "12px" : "14px 16px",
-        borderRadius: "10px",
-        border: "1px solid rgba(129,182,76,0.22)",
-        background: "linear-gradient(180deg, rgba(129,182,76,0.08) 0%, rgba(38,36,33,0.9) 100%)",
-      }}
-    >
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap" }}>
-        <div>
-          <div style={{ fontSize: "12px", fontWeight: 700, letterSpacing: "0.07em", textTransform: "uppercase", color: "#cbb88b" }}>
-            How was this puzzle?
-          </div>
-          <div style={{ fontSize: "12px", color: "var(--text-muted)", marginTop: "3px" }}>
-            Rate it to load the next puzzle in your route.
-          </div>
-        </div>
-        <button
-          onClick={onRetry}
-          style={{
-            padding: "6px 12px",
-            borderRadius: "6px",
-            border: "1px solid var(--border)",
-            background: "transparent",
-            color: "var(--text-muted)",
-            fontSize: "12px",
-            cursor: "pointer",
-            fontFamily: "inherit",
-            whiteSpace: "nowrap",
-          }}
-        >
-          Retry this puzzle
-        </button>
-      </div>
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: compact ? "1fr" : "1fr 1fr 1fr",
-          gap: "8px",
-        }}
-      >
-        {SRS_BUTTONS.map((btn, i) => (
-          <button
-            key={btn.key}
-            onMouseEnter={() => onHover(i)}
-            onMouseLeave={() => onHover(null)}
-            onClick={() => onRate(btn.key)}
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              alignItems: "center",
-              justifyContent: "center",
-              padding: compact ? "12px 10px" : "11px 8px",
-              borderRadius: "8px",
-              background: hoveredSrs === i ? btn.hoverBg : btn.bg,
-              border: `1px solid ${btn.border}`,
-              color: btn.color,
-              cursor: "pointer",
-              fontFamily: "inherit",
-              transition: "background var(--transition-fast), transform 0.1s",
-              gap: "3px",
-              minHeight: compact ? "64px" : undefined,
-            }}
-            onMouseDown={(e) => { e.currentTarget.style.transform = "scale(0.98)"; }}
-            onMouseUp={(e) => { e.currentTarget.style.transform = "scale(1)"; }}
-          >
-            <span style={{ fontSize: "14px", fontWeight: 700 }}>{btn.label}</span>
-            <span style={{ fontSize: "10px", opacity: 0.7 }}>{btn.interval} [{btn.shortcut}]</span>
-          </button>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-// ── Main Component ────────────────────────────────────────────────────────────
 interface PuzzleTrainerProps {
   onOpenGameReview?: (target: PuzzleReviewTarget) => void;
+  requestedFilter?: PuzzleRequestedFilter | null;
+  onRequestedFilterHandled?: () => void;
 }
 
-export default function PuzzleTrainer({ onOpenGameReview }: PuzzleTrainerProps) {
+export default function PuzzleTrainer({
+  onOpenGameReview,
+  requestedFilter = null,
+  onRequestedFilterHandled,
+}: PuzzleTrainerProps) {
   const { userId } = useAuth();
+  const [prefs] = usePreferences();
+
   const [trainingMode, setTrainingMode] = useState<PuzzleTrainingMode>("mixed");
+  const [phaseFilter, setPhaseFilter] = useState<PuzzlePhase | "all">("all");
+  const [colorFilter, setColorFilter] = useState<"white" | "black" | "all">("all");
+  const [kindFilter, setKindFilter] = useState<PuzzleTrainingKind | "all">("all");
+  const [motifFilter, setMotifFilter] = useState<string>("all");
+  const [openingFilter, setOpeningFilter] = useState<string>("all");
+  const [openingsList, setOpeningsList] = useState<Array<{ eco: string; name: string; count: number }>>([]);
+  const [showFilters, setShowFilters] = useState(false);
+
   const [modeReady, setModeReady] = useState(false);
   const [puzzles, setPuzzles] = useState<Puzzle[]>([]);
   const [progressStats, setProgressStats] = useState<PuzzleProgressStats | null>(null);
   const [currentIndex, setCurrentIndex] = useState(0);
   const [state, setState] = useState<PuzzleState>("solving");
-  
-  // Interactive puzzle state
+
   const [playedMoves, setPlayedMoves] = useState<string[]>([]);
   const [viewPly, setViewPly] = useState<number>(0);
-
-  // Wrong move visual feedback
   const [wrongFen, setWrongFen] = useState<string | undefined>();
   const [wrongLastMove, setWrongLastMove] = useState<[Key, Key] | undefined>();
+  const [promotionPending, setPromotionPending] = useState<{
+    orig: Key;
+    dest: Key;
+    color: "w" | "b";
+  } | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [inlineError, setInlineError] = useState<string | null>(null);
   const [hoveredSrs, setHoveredSrs] = useState<number | null>(null);
-  // Track which puzzle IDs have been rated this session (for sidebar "done" indicator).
   const [ratedIds, setRatedIds] = useState<Set<string>>(new Set());
   const [sessionSolvedCount, setSessionSolvedCount] = useState(0);
-  // Experimental reset state
-  const [resetting, setResetting] = useState(false);
+  const [cleanStreak, setCleanStreak] = useState(0);
+  const [bestStreak, setBestStreak] = useState(0);
   const [mistakeCount, setMistakeCount] = useState(0);
   const [wasRevealed, setWasRevealed] = useState(false);
+  const [hintLevel, setHintLevel] = useState<0 | 1 | 2>(0);
   const [showPlayedMove, setShowPlayedMove] = useState(false);
   const [isCompactLayout, setIsCompactLayout] = useState(false);
+  const [resetting, setResetting] = useState(false);
 
   const wrongResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastLoadedModeRef = useRef<PuzzleTrainingMode>("mixed");
+  const revealTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const puzzleShownAtRef = useRef<number>(Date.now());
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -378,11 +238,8 @@ export default function PuzzleTrainer({ onOpenGameReview }: PuzzleTrainerProps) 
       setTrainingMode(stored);
     }
     const storedSolved = window.sessionStorage.getItem(PUZZLE_SESSION_SOLVED_STORAGE_KEY);
-    if (storedSolved) {
-      const parsed = Number(storedSolved);
-      if (Number.isFinite(parsed) && parsed >= 0) {
-        setSessionSolvedCount(Math.floor(parsed));
-      }
+    if (storedSolved && Number.isFinite(Number(storedSolved))) {
+      setSessionSolvedCount(Math.max(0, Math.floor(Number(storedSolved))));
     }
     setModeReady(true);
   }, []);
@@ -397,83 +254,6 @@ export default function PuzzleTrainer({ onOpenGameReview }: PuzzleTrainerProps) 
     window.sessionStorage.setItem(PUZZLE_SESSION_SOLVED_STORAGE_KEY, String(sessionSolvedCount));
   }, [modeReady, sessionSolvedCount]);
 
-  const resetSession = useCallback(() => {
-    setCurrentIndex(0);
-    setRatedIds(new Set());
-    setPlayedMoves([]);
-    setViewPly(0);
-    setState("solving");
-    setWrongFen(undefined);
-    setWrongLastMove(undefined);
-    setMistakeCount(0);
-    setWasRevealed(false);
-    setShowPlayedMove(false);
-  }, []);
-
-  const fetchPuzzles = useCallback(async (mode: PuzzleTrainingMode) => {
-    if (!userId) {
-      setError("Sign in to load puzzles.");
-      setLoading(false);
-      return;
-    }
-
-    setLoading(true);
-    setError(null);
-    setInlineError(null);
-    try {
-      const res = await fetch(`/api/puzzles?limit=${PUZZLE_BATCH_LIMIT}&mode=${mode}`, {
-        headers: {
-          ...(await getClientAuthHeaders()),
-        },
-      });
-      if (!res.ok) {
-        const payload = (await res.json().catch(() => ({}))) as { error?: string };
-        if (res.status === 401) {
-          throw new Error("Sign in to load puzzles.");
-        }
-        throw new Error(payload.error ?? "Failed to load puzzles");
-      }
-      const payload = (await res.json()) as { puzzles?: Puzzle[]; stats?: PuzzleProgressStats };
-      setPuzzles(payload.puzzles ?? []);
-      setProgressStats(payload.stats ?? null);
-      lastLoadedModeRef.current = mode;
-      resetSession();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (puzzles.length > 0) {
-        setInlineError(`Couldn't load ${mode} puzzles. Showing ${lastLoadedModeRef.current} instead.`);
-        if (mode !== lastLoadedModeRef.current) {
-          setTrainingMode(lastLoadedModeRef.current);
-        }
-      } else {
-        setError(msg);
-      }
-    } finally {
-      setLoading(false);
-    }
-  }, [puzzles.length, resetSession, userId]);
-
-  // ── Fetch due puzzles ─────────────────────────────────────────────────────
-  useEffect(() => {
-    if (!modeReady) return;
-    void fetchPuzzles(trainingMode);
-  }, [fetchPuzzles, modeReady, trainingMode]);
-
-  // ── Reset board when puzzle changes ──────────────────────────────────────
-  const currentPuzzle = puzzles[currentIndex] ?? null;
-
-  useEffect(() => {
-    if (!currentPuzzle) return;
-    setPlayedMoves([]);
-    setViewPly(0);
-    setState("solving");
-    setWrongFen(undefined);
-    setWrongLastMove(undefined);
-    setMistakeCount(0);
-    setWasRevealed(false);
-    setShowPlayedMove(false);
-  }, [currentPuzzle]);
-
   useEffect(() => {
     if (typeof window === "undefined") return;
     const syncLayout = () => setIsCompactLayout(window.innerWidth < 960);
@@ -482,7 +262,99 @@ export default function PuzzleTrainer({ onOpenGameReview }: PuzzleTrainerProps) 
     return () => window.removeEventListener("resize", syncLayout);
   }, []);
 
-  // Compute Fen and LastMove based on viewPly
+  const resetPuzzleUi = useCallback(() => {
+    setPlayedMoves([]);
+    setViewPly(0);
+    setState("solving");
+    setWrongFen(undefined);
+    setWrongLastMove(undefined);
+    setPromotionPending(null);
+    setMistakeCount(0);
+    setWasRevealed(false);
+    setHintLevel(0);
+    setShowPlayedMove(false);
+    puzzleShownAtRef.current = Date.now();
+  }, []);
+
+  const lastHandledFilterKeyRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!requestedFilter || lastHandledFilterKeyRef.current === requestedFilter.key) return;
+    lastHandledFilterKeyRef.current = requestedFilter.key;
+    if (requestedFilter.mode) setTrainingMode(requestedFilter.mode);
+    setPhaseFilter(requestedFilter.phase ?? "all");
+    setColorFilter(requestedFilter.color ?? "all");
+    setMotifFilter(requestedFilter.motif ?? "all");
+    setOpeningFilter(requestedFilter.opening ?? "all");
+    if (
+      (requestedFilter.phase && requestedFilter.phase !== "all") ||
+      (requestedFilter.color && requestedFilter.color !== "all") ||
+      (requestedFilter.motif && requestedFilter.motif !== "all") ||
+      (requestedFilter.opening && requestedFilter.opening !== "all")
+    ) {
+      setShowFilters(true);
+    }
+    onRequestedFilterHandled?.();
+  }, [requestedFilter, onRequestedFilterHandled]);
+
+  const fetchPuzzles = useCallback(
+    async (mode: PuzzleTrainingMode) => {
+      if (!userId) {
+        setError("Sign in to load puzzles.");
+        setLoading(false);
+        return;
+      }
+      setLoading(true);
+      setError(null);
+      try {
+        const params = new URLSearchParams({
+          limit: String(PUZZLE_BATCH_LIMIT),
+          mode,
+          phase: phaseFilter,
+          color: colorFilter,
+          kind: kindFilter,
+          motif: motifFilter,
+          opening: openingFilter,
+        });
+        const res = await fetch(`/api/puzzles?${params.toString()}`, {
+          headers: await getClientAuthHeaders(),
+        });
+        if (!res.ok) {
+          const payload = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(payload.error ?? "Failed to load puzzles");
+        }
+        const payload = (await res.json()) as {
+          puzzles?: Puzzle[];
+          stats?: PuzzleProgressStats;
+          openings?: Array<{ eco: string; name: string; count: number }>;
+        };
+        setPuzzles(payload.puzzles ?? []);
+        setProgressStats(payload.stats ?? null);
+        if (payload.openings) setOpeningsList(payload.openings);
+        setCurrentIndex(0);
+        setRatedIds(new Set());
+        resetPuzzleUi();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [colorFilter, kindFilter, motifFilter, openingFilter, phaseFilter, resetPuzzleUi, userId]
+  );
+
+  useEffect(() => {
+    if (!modeReady) return;
+    void fetchPuzzles(trainingMode);
+  }, [fetchPuzzles, modeReady, trainingMode]);
+
+  const currentPuzzle = puzzles[currentIndex] ?? null;
+
+  useEffect(() => {
+    if (!currentPuzzle) return;
+    resetPuzzleUi();
+  }, [currentPuzzle, resetPuzzleUi]);
+
   const baseFen = currentPuzzle?.fen ?? "start";
   const playedInGameLabel = useMemo(() => {
     if (!currentPuzzle?.blunder_move) return "-";
@@ -492,11 +364,7 @@ export default function PuzzleTrainer({ onOpenGameReview }: PuzzleTrainerProps) 
   const { displayFen, displayLastMove } = useMemo(() => {
     let f = baseFen;
     let lm: [Key, Key] | undefined;
-    
-    if (wrongFen) {
-      return { displayFen: wrongFen, displayLastMove: wrongLastMove };
-    }
-
+    if (wrongFen) return { displayFen: wrongFen, displayLastMove: wrongLastMove };
     if (currentPuzzle) {
       for (let i = 0; i < viewPly; i++) {
         const uci = playedMoves[i];
@@ -509,77 +377,219 @@ export default function PuzzleTrainer({ onOpenGameReview }: PuzzleTrainerProps) 
     return { displayFen: f, displayLastMove: lm };
   }, [baseFen, currentPuzzle, viewPly, playedMoves, wrongFen, wrongLastMove]);
 
-
-  const revealTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
-  // ── Retry current puzzle (reset to initial position) ─────────────────────
   const retryPuzzle = useCallback(() => {
     if (wrongResetTimerRef.current) clearTimeout(wrongResetTimerRef.current);
     if (revealTimerRef.current) clearInterval(revealTimerRef.current);
-    setPlayedMoves([]);
-    setViewPly(0);
-    setState("solving");
-    setWrongFen(undefined);
-    setWrongLastMove(undefined);
-    setMistakeCount(0);
-    setWasRevealed(false);
-  }, []);
+    resetPuzzleUi();
+  }, [resetPuzzleUi]);
 
-  // ── SRS rating update ─────────────────────────────────────────────────────
-  const handleSrsRating = useCallback(async (choice: SrsChoice) => {
-    if (!currentPuzzle) return;
+  const handleSrsRating = useCallback(
+    async (choice: FsrsRatingChoice) => {
+      if (!currentPuzzle) return;
+      const timeSpentMs = Math.max(0, Date.now() - puzzleShownAtRef.current);
 
-    try {
-      const res = await fetch("/api/puzzles", {
-        method: "PATCH",
-        headers: {
-          "Content-Type": "application/json",
-          ...(await getClientAuthHeaders()),
-        },
-        body: JSON.stringify({
-          puzzleId: currentPuzzle.id,
-          choice,
-          revealed: wasRevealed,
-          mistakes: mistakeCount,
-        }),
-      });
-      const payload = (await res.json().catch(() => ({}))) as { stats?: PuzzleProgressStats };
-      if (res.ok && payload.stats) {
-        setProgressStats(payload.stats);
+      try {
+        const res = await fetch("/api/puzzles", {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            ...(await getClientAuthHeaders()),
+          },
+          body: JSON.stringify({
+            puzzleId: currentPuzzle.id,
+            choice,
+            revealed: wasRevealed,
+            mistakes: mistakeCount,
+            timeSpentMs,
+          }),
+        });
+        const payload = (await res.json().catch(() => ({}))) as {
+          stats?: PuzzleProgressStats;
+        };
+        if (res.ok) {
+          if (payload.stats) setProgressStats(payload.stats);
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new Event("chessrecall:progress-updated"));
+          }
+        }
+      } catch {
+        // non-fatal
       }
-    } catch {
-      // Silently fail — puzzle still advances
-    }
 
-    setRatedIds((prev) => new Set(prev).add(currentPuzzle.id));
-    setSessionSolvedCount((prev) => prev + 1);
+      if (!wasRevealed && mistakeCount === 0 && choice !== "again") {
+        setCleanStreak((s) => {
+          const next = s + 1;
+          setBestStreak((b) => Math.max(b, next));
+          return next;
+        });
+      } else {
+        setCleanStreak(0);
+      }
 
-    if (currentIndex >= puzzles.length - 1) {
-      await fetchPuzzles(trainingMode);
-      return;
-    }
+      setRatedIds((prev) => new Set(prev).add(currentPuzzle.id));
+      setSessionSolvedCount((prev) => prev + 1);
 
-    setCurrentIndex((prev) => prev + 1);
-  }, [currentIndex, currentPuzzle, fetchPuzzles, mistakeCount, puzzles.length, trainingMode, wasRevealed]);
+      if (currentIndex >= puzzles.length - 1) {
+        playChessSound("complete", prefs.soundEnabled);
+        setCurrentIndex(puzzles.length);
+        return;
+      }
+      setCurrentIndex((prev) => prev + 1);
+    },
+    [
+      currentIndex,
+      currentPuzzle,
+      mistakeCount,
+      prefs.soundEnabled,
+      puzzles.length,
+      wasRevealed,
+    ]
+  );
 
-  // ── Keyboard shortcuts for SRS rating & history review ─────────────────────
+  const executeMoveUci = useCallback(
+    (moveUci: string) => {
+      if (!currentPuzzle) return;
+      const targetLine = getPuzzleSolutionLineUci(currentPuzzle);
+
+      if (state !== "solving") {
+        try {
+          const chess = new Chess(displayFen);
+          const m = chess.move({
+            from: moveUci.slice(0, 2),
+            to: moveUci.slice(2, 4),
+            promotion: moveUci.length > 4 ? (moveUci[4] as "q" | "r" | "b" | "n") : "q",
+          });
+          if (m) {
+            playChessSound(m.captured ? "capture" : chess.inCheck() ? "check" : "move", prefs.soundEnabled);
+            const actualUci = `${m.from}${m.to}${m.promotion ?? ""}`;
+            const branchBase = playedMoves.slice(0, viewPly);
+            const newPlayed = [...branchBase, actualUci];
+            setPlayedMoves(newPlayed);
+            setViewPly(newPlayed.length);
+          }
+        } catch {}
+        return;
+      }
+
+      if (viewPly !== playedMoves.length) {
+        setViewPly(playedMoves.length);
+        return;
+      }
+
+      const expectedMove = targetLine[playedMoves.length];
+      const isCorrect =
+        expectedMove &&
+        (expectedMove === moveUci || (moveUci.length === 4 && expectedMove.startsWith(moveUci)));
+
+      if (isCorrect) {
+        const canonicalMove = expectedMove;
+        const newPlayed = [...playedMoves, canonicalMove];
+        setPlayedMoves(newPlayed);
+        setViewPly(newPlayed.length);
+
+        const nextBoardFen = applyUciMove(displayFen, canonicalMove);
+        if (nextBoardFen) {
+          const c = new Chess(nextBoardFen);
+          playChessSound(c.inCheck() ? "check" : "correct", prefs.soundEnabled);
+        } else {
+          playChessSound("correct", prefs.soundEnabled);
+        }
+
+        const isFinished = newPlayed.length >= targetLine.length;
+        if (isFinished) {
+          setState("correct");
+          setTimeout(() => setState("rating"), 500);
+        } else {
+          const nextMoveUci = targetLine[newPlayed.length];
+          setTimeout(() => {
+            playChessSound("move", prefs.soundEnabled);
+            setPlayedMoves((prev) => {
+              const p2 = [...prev, nextMoveUci];
+              setViewPly(p2.length);
+              return p2;
+            });
+          }, 320);
+        }
+      } else {
+        playChessSound("wrong", prefs.soundEnabled);
+        setState("wrong");
+        setMistakeCount((prev) => prev + 1);
+        const wFen = applyUciMove(displayFen, moveUci);
+        if (wFen) {
+          setWrongFen(wFen);
+          setWrongLastMove(uciToSquares(moveUci));
+        }
+        if (wrongResetTimerRef.current) clearTimeout(wrongResetTimerRef.current);
+        wrongResetTimerRef.current = setTimeout(() => {
+          setWrongFen(undefined);
+          setWrongLastMove(undefined);
+          setState("solving");
+        }, 750);
+      }
+    },
+    [currentPuzzle, displayFen, playedMoves, prefs.soundEnabled, state, viewPly]
+  );
+
+  const handleMove = useCallback(
+    (orig: Key, dest: Key) => {
+      if (!currentPuzzle) return;
+      try {
+        const chess = new Chess(displayFen);
+        const piece = chess.get(orig as Parameters<Chess["get"]>[0]);
+        if (
+          piece?.type === "p" &&
+          ((piece.color === "w" && dest[1] === "8") || (piece.color === "b" && dest[1] === "1"))
+        ) {
+          setPromotionPending({ orig, dest, color: piece.color });
+          return;
+        }
+      } catch {}
+      executeMoveUci(`${orig}${dest}`);
+    },
+    [currentPuzzle, displayFen, executeMoveUci]
+  );
+
+  const handleRevealSolution = useCallback(() => {
+    if (!currentPuzzle) return;
+    const targetLine = getPuzzleSolutionLineUci(currentPuzzle);
+    setWasRevealed(true);
+    setPlayedMoves(targetLine);
+    setViewPly(0);
+    setState("correct");
+
+    if (revealTimerRef.current) clearInterval(revealTimerRef.current);
+    let current = 0;
+    revealTimerRef.current = setInterval(() => {
+      current++;
+      if (current > targetLine.length) {
+        if (revealTimerRef.current) clearInterval(revealTimerRef.current);
+        setTimeout(() => setState("rating"), 400);
+      } else {
+        playChessSound("move", prefs.soundEnabled);
+        setViewPly(current);
+      }
+    }, 520);
+  }, [currentPuzzle, prefs.soundEnabled]);
+
   useEffect(() => {
     function handleKey(e: KeyboardEvent) {
       if (state === "rating" || state === "correct") {
         if (e.key === "ArrowLeft") setViewPly((p) => Math.max(0, p - 1));
         if (e.key === "ArrowRight") setViewPly((p) => Math.min(playedMoves.length, p + 1));
       }
-      
+      if (state === "solving" && (e.key === "h" || e.key === "H")) {
+        setHintLevel((h) => (h < 2 ? ((h + 1) as 0 | 1 | 2) : 2));
+      }
       if (state !== "rating") return;
-      if (e.key === "1") handleSrsRating("hard");
-      else if (e.key === "2") handleSrsRating("good");
-      else if (e.key === "3") handleSrsRating("easy");
+      if (e.key === "1") void handleSrsRating("again");
+      else if (e.key === "2") void handleSrsRating("hard");
+      else if (e.key === "3") void handleSrsRating("good");
+      else if (e.key === "4") void handleSrsRating("easy");
     }
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
   }, [state, playedMoves.length, handleSrsRating]);
 
-  // ── Cleanup timers on unmount ─────────────────────────────────────────────
   useEffect(() => {
     return () => {
       if (wrongResetTimerRef.current) clearTimeout(wrongResetTimerRef.current);
@@ -587,135 +597,17 @@ export default function PuzzleTrainer({ onOpenGameReview }: PuzzleTrainerProps) 
     };
   }, []);
 
-  // ── Handle user move ──────────────────────────────────────────────────────
-  const handleMove = useCallback((orig: Key, dest: Key) => {
-    if (!currentPuzzle) return;
-
-    const moveUci = `${orig}${dest}`;
-    
-    // Support either the new solution_line_uci array, legacy solution_move, or Postgres stringified arrays
-    const targetLine = getPuzzleSolutionLineUci(currentPuzzle);
-
-    // ── If we are already done solving, allow free play
-    if (state !== "solving") {
-      try {
-        const chess = new Chess(displayFen);
-        const m = chess.move({ from: orig, to: dest, promotion: "q" });
-        if (m) {
-          const actualUci = `${m.from}${m.to}${m.promotion ? m.promotion : ""}`;
-          const branchBase = playedMoves.slice(0, viewPly);
-          const newPlayed = [...branchBase, actualUci];
-          setPlayedMoves(newPlayed);
-          setViewPly(newPlayed.length);
-        }
-      } catch { /* ignore illegal free moves */ }
-      return;
-    }
-
-    // Must be at the latest ply while solving the puzzle line.
-    if (viewPly !== playedMoves.length) {
-      setViewPly(playedMoves.length);
-      return;
-    }
-
-    // ── Solving logic
-    const expectedMove = targetLine[playedMoves.length];
-    
-    // Use startsWith to elegantly handle cases where the puzzle expects a promotion (e.g. "e7e8q") 
-    // but the UI dragging interaction only emitted "e7e8".
-    const isCorrect = expectedMove && expectedMove.startsWith(moveUci);
-
-    if (isCorrect) {
-      const newPlayed = [...playedMoves, moveUci];
-      setPlayedMoves(newPlayed);
-      setViewPly(newPlayed.length);
-
-      const isFinished = newPlayed.length >= targetLine.length;
-
-      if (isFinished) {
-        setState("correct");
-        setTimeout(() => setState("rating"), 600);
-      } else {
-        // Opponent's turn
-        const nextMoveUci = targetLine[newPlayed.length];
-        
-        setTimeout(() => {
-            setPlayedMoves(prev => {
-               const p2 = [...prev, nextMoveUci];
-               setViewPly(p2.length);
-               return p2;
-            });
-        }, 350);
-      }
-    } else {
-      // Wrong move logic
-      setState("wrong");
-      setMistakeCount((prev) => prev + 1);
-      const wFen = applyUciMove(displayFen, moveUci);
-      if (wFen) {
-         setWrongFen(wFen);
-         setWrongLastMove([orig, dest]);
-      }
-      if (wrongResetTimerRef.current) clearTimeout(wrongResetTimerRef.current);
-      wrongResetTimerRef.current = setTimeout(() => {
-         setWrongFen(undefined);
-         setWrongLastMove(undefined);
-         setState("solving");
-      }, 800);
-    }
-  }, [currentPuzzle, state, viewPly, playedMoves, displayFen]);
-
-  // ── Reveal solution manually ──────────────────────────────────────────────
-  const handleRevealSolution = useCallback(() => {
-    if (!currentPuzzle) return;
-
-    const targetLine = getPuzzleSolutionLineUci(currentPuzzle);
-
-    setWasRevealed(true);
-    setPlayedMoves(targetLine);
-    setViewPly(0);
-    setState("correct");
-
-    if (revealTimerRef.current) clearInterval(revealTimerRef.current);
-    
-    let current = 0;
-    revealTimerRef.current = setInterval(() => {
-      current++;
-      if (current > targetLine.length) {
-        if (revealTimerRef.current) clearInterval(revealTimerRef.current);
-        setTimeout(() => setState("rating"), 500);
-      } else {
-        setViewPly(current);
-      }
-    }, 600);
-  }, [currentPuzzle]);
-
-  // ── Explore Engine Lines (Post-solution) ──────────────────────────────────
-  const handleApplyEngineLine = useCallback((uciMoves: string[]) => {
-    if (state !== "rating" && state !== "correct") return;
-    setPlayedMoves(prev => {
-      // Create new state that concatenates the engine moves.
-      const np = [...prev, ...uciMoves];
-      setViewPly(np.length);
-      return np;
-    });
-  }, [state]);
-
-
-  // ── Render ────────────────────────────────────────────────────────────────
   const isSolving = state === "solving";
   const isWrong = state === "wrong";
   const isCorrect = state === "correct" || state === "rating";
   const isRating = state === "rating";
   const isAutoRevealing = wasRevealed && state === "correct" && viewPly < playedMoves.length;
 
-  // Live analysis: only active after the puzzle is solved
   const { lines: engineLines, depth: engineDepth, isSearching: engineSearching } = useLiveAnalysis(
     displayFen,
-    isRating || state === "correct" // Run engine as soon as solved to populate cache
+    isRating || state === "correct"
   );
 
-  // ── Eval cache: fen → score (white POV) ───────────────────────────────────
   const evalCacheRef = useRef<Map<string, number>>(new Map());
   useEffect(() => {
     if (engineLines.length > 0 && engineDepth >= 8) {
@@ -723,121 +615,91 @@ export default function PuzzleTrainer({ onOpenGameReview }: PuzzleTrainerProps) 
     }
   }, [displayFen, engineLines, engineDepth]);
 
-  // ── Board Annotation (WintrChess style !!, ?, etc.) ───────────────────────
   const boardAnnotation = useMemo((): MoveAnnotationOverlay | undefined => {
     if (viewPly === 0 || playedMoves.length === 0 || !playedMoves[viewPly - 1]) return undefined;
     const lastUci = playedMoves[viewPly - 1];
-
     let parentFen = baseFen;
     for (let i = 0; i < viewPly - 1; i++) {
-        const u = playedMoves[i];
-        if (!u) break;
-        const next = applyUciMove(parentFen, u);
-        if (next) parentFen = next;
+      const next = applyUciMove(parentFen, playedMoves[i]);
+      if (next) parentFen = next;
     }
-
     const prevScore = evalCacheRef.current.get(parentFen);
-    const currScore = engineLines.length > 0 ? engineLines[0].score : evalCacheRef.current.get(displayFen);
-    
+    const currScore =
+      engineLines.length > 0 ? engineLines[0].score : evalCacheRef.current.get(displayFen);
     if (prevScore === undefined || currScore === undefined) return undefined;
 
-    let cls: import("@/lib/analysis").MoveClassification | null = null;
     try {
-      const chess = new Chess(parentFen);
-      const turnBefore = chess.turn();
-      const isSacrifice = false; // Could implement sacrifice check here
-      cls = classifyMove(prevScore, currScore, turnBefore, isSacrifice);
-    } catch { return undefined; }
-
-    if (!cls || cls === "book") return undefined;
-
-    const destSquare = lastUci.slice(2, 4) as Key;
-    const SYMBOLS: Record<string, string> = {
-      brilliant: "!!",
-      great: "!",
-      inaccuracy: "?!",
-      mistake: "?",
-      blunder: "??",
-      miss: "?",
-    };
-    const symbol = SYMBOLS[cls];
-    if (!symbol) return undefined;
-    
-    const CLASSIFICATION_COLOR: Record<string, string> = {
-      brilliant: "#1baca6",
-      great: "#5c8bb0",
-      inaccuracy: "#f6b43d",
-      mistake: "#ee6b23",
-      blunder: "#fa412d",
-      miss: "#ff7769",
-    };
-
-    return { square: destSquare, symbol, color: CLASSIFICATION_COLOR[cls] ?? "#999" };
+      const turnBefore = new Chess(parentFen).turn();
+      const cls = classifyMove(prevScore, currScore, turnBefore, false);
+      const SYMBOLS: Record<string, string> = {
+        brilliant: "!!",
+        great: "!",
+        inaccuracy: "?!",
+        mistake: "?",
+        blunder: "??",
+        miss: "?",
+      };
+      const symbol = SYMBOLS[cls];
+      if (!symbol) return undefined;
+      const COLOR: Record<string, string> = {
+        brilliant: "#1baca6",
+        great: "#5c8bb0",
+        inaccuracy: "#f6b43d",
+        mistake: "#ee6b23",
+        blunder: "#fa412d",
+        miss: "#ff7769",
+      };
+      return { square: lastUci.slice(2, 4) as Key, symbol, color: COLOR[cls] ?? "#999" };
+    } catch {
+      return undefined;
+    }
   }, [displayFen, engineLines, viewPly, playedMoves, baseFen]);
 
-  // Engine arrows on the board post-solution
-  const engineShapes = useMemo((): DrawShape[] => {
-    if (!isCorrect || engineLines.length === 0 || engineDepth < 4) return [];
-    return engineLines.slice(0, 2).map((line, i) => ({
-      orig: line.move.slice(0, 2) as Key,
-      dest: line.move.slice(2, 4) as Key,
-      brush: i === 0 ? "paleBlue" : "paleGrey",
-    }));
-  }, [isCorrect, engineLines, engineDepth]);
+  const hintExpectedUci = useMemo(() => {
+    if (!currentPuzzle || !isSolving) return null;
+    const line = getPuzzleSolutionLineUci(currentPuzzle);
+    return line[playedMoves.length] ?? null;
+  }, [currentPuzzle, isSolving, playedMoves.length]);
+
+  const highlightSquare: Key | null =
+    hintLevel >= 1 && hintExpectedUci ? (hintExpectedUci.slice(0, 2) as Key) : null;
+
+  const boardShapes = useMemo((): DrawShape[] => {
+    if (isSolving && hintLevel >= 2 && hintExpectedUci) {
+      return [
+        {
+          orig: hintExpectedUci.slice(0, 2) as Key,
+          dest: hintExpectedUci.slice(2, 4) as Key,
+          brush: "green",
+        },
+      ];
+    }
+    if (isCorrect && engineLines.length > 0 && engineDepth >= 4) {
+      return engineLines.slice(0, 2).map((line, i) => ({
+        orig: line.move.slice(0, 2) as Key,
+        dest: line.move.slice(2, 4) as Key,
+        brush: i === 0 ? "paleBlue" : "paleGrey",
+      }));
+    }
+    return [];
+  }, [engineDepth, engineLines, hintExpectedUci, hintLevel, isCorrect, isSolving]);
 
   if (loading) {
     return (
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          flex: 1,
-          color: "var(--text-muted)",
-          fontSize: "13px",
-          gap: "10px",
-        }}
-      >
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ animation: "spin 1s linear infinite" }}>
-          <path d="M21 12a9 9 0 1 1-6.219-8.56"/>
-        </svg>
-        Loading puzzles...
-        <style>{`@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }`}</style>
+      <div className="flex flex-1 items-center justify-center p-8 text-sm text-[var(--text-muted)]">
+        Loading your FSRS puzzle queue…
       </div>
     );
   }
 
   if (error) {
     return (
-      <div
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          alignItems: "center",
-          justifyContent: "center",
-          flex: 1,
-          gap: "12px",
-          padding: "40px 24px",
-          textAlign: "center",
-        }}
-      >
-        <div style={{ fontSize: "13px", color: "var(--red)" }}>
-          Failed to load puzzles: {error}
-        </div>
+      <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+        <div className="text-sm text-[var(--red)]">{error}</div>
         <button
-          onClick={() => {
-            void fetchPuzzles(trainingMode);
-          }}
-          style={{
-            padding: "7px 16px",
-            borderRadius: "6px",
-            border: "1px solid var(--border)",
-            background: "var(--bg-elevated)",
-            color: "var(--text-primary)",
-            cursor: "pointer",
-            fontSize: "13px",
-            fontFamily: "inherit",
-          }}
+          type="button"
+          onClick={() => void fetchPuzzles(trainingMode)}
+          className="rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)] px-4 py-2 text-xs font-semibold"
         >
           Retry
         </button>
@@ -845,106 +707,60 @@ export default function PuzzleTrainer({ onOpenGameReview }: PuzzleTrainerProps) 
     );
   }
 
-  // All puzzles done
-  if (currentIndex >= puzzles.length) {
-    // Find the earliest next due time among the puzzles just reviewed.
-    const nextDue = puzzles
-      .map((p) => p.srs_due_at)
-      .filter(Boolean)
-      .sort()[0] ?? null;
-
-    const nextDueLabel = (() => {
-      if (!nextDue) return null;
-      const diffMs = new Date(nextDue).getTime() - Date.now();
-      if (diffMs <= 0) return "soon";
-      const mins = Math.round(diffMs / 60_000);
-      if (mins < 60) return `in ${mins} min`;
-      const hrs = Math.round(diffMs / 3_600_000);
-      if (hrs < 24) return `in ${hrs}h`;
-      const days = Math.round(diffMs / 86_400_000);
-      return `in ${days}d`;
-    })();
-
+  // Session complete or empty filter state
+  if (currentIndex >= puzzles.length || puzzles.length === 0 || !currentPuzzle) {
+    const isComplete = puzzles.length > 0 && currentIndex >= puzzles.length;
     return (
-      <div
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          alignItems: "center",
-          justifyContent: "center",
-          flex: 1,
-          gap: "16px",
-          padding: "40px 24px",
-          textAlign: "center",
-        }}
-      >
-        <div
-          style={{
-            width: "64px",
-            height: "64px",
-            borderRadius: "50%",
-            background: "var(--green-dim)",
-            border: "1px solid rgba(134,166,102,0.3)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="var(--green)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <polyline points="20 6 9 17 4 12"/>
-          </svg>
+      <div className="flex flex-1 flex-col items-center justify-center gap-5 p-8 text-center">
+        <div className="flex h-16 w-16 items-center justify-center rounded-full border border-[var(--green)]/30 bg-[var(--green-dim)]">
+          <CheckCircle2 className="h-8 w-8 text-[var(--green)]" />
         </div>
         <div>
-          <div style={{ fontSize: "16px", fontWeight: 700, color: "var(--text-primary)", marginBottom: "6px" }}>
-            Session complete!
-          </div>
-          <div style={{ fontSize: "13px", color: "var(--text-muted)", maxWidth: "320px" }}>
-            You reviewed {puzzles.length} puzzle{puzzles.length === 1 ? "" : "s"}.
-            {nextDueLabel && (
-              <> Your next review is due <span style={{ color: "var(--text-secondary)", fontWeight: 600 }}>{nextDueLabel}</span>.</>
-            )}
-          </div>
+          <h2 className="text-lg font-extrabold text-[var(--text-primary)]">
+            {isComplete ? "Batch Complete!" : "No puzzles match these filters"}
+          </h2>
+          <p className="mt-1 max-w-md text-xs text-[var(--text-muted)]">
+            {isComplete
+              ? `You completed ${puzzles.length} puzzles · Best clean streak this session: ${bestStreak}`
+              : "Adjust your mode or tactical filters below to load another training batch."}
+          </p>
         </div>
-        <div style={{ width: "100%", maxWidth: "460px", display: "flex", flexDirection: "column", gap: "10px" }}>
+
+        <div className="w-full max-w-md flex flex-col gap-3">
           <TrainingModeSelector mode={trainingMode} onChange={setTrainingMode} compact={isCompactLayout} />
-          <button
-            type="button"
-            onClick={() => {
-              void fetchPuzzles(trainingMode);
-            }}
-            style={{
-              padding: "10px 14px",
-              borderRadius: "8px",
-              border: "1px solid var(--border)",
-              background: "var(--bg-elevated)",
-              color: "var(--text-primary)",
-              cursor: "pointer",
-              fontSize: "13px",
-              fontFamily: "inherit",
-              fontWeight: 600,
-            }}
-          >
-            Load next batch
-          </button>
+          <div className="flex flex-wrap justify-center gap-2">
+            {(phaseFilter !== "all" ||
+              colorFilter !== "all" ||
+              motifFilter !== "all" ||
+              kindFilter !== "all" ||
+              openingFilter !== "all") && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPhaseFilter("all");
+                  setColorFilter("all");
+                  setMotifFilter("all");
+                  setKindFilter("all");
+                  setOpeningFilter("all");
+                }}
+                className="rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-dim)] px-4 py-2 text-xs font-bold text-[var(--accent)]"
+              >
+                Clear Filters
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void fetchPuzzles(trainingMode)}
+              className="rounded-lg bg-[var(--green)] px-5 py-2 text-xs font-extrabold text-[#111]"
+            >
+              Load Next Batch
+            </button>
+          </div>
         </div>
       </div>
     );
   }
 
-  if (puzzles.length === 0 || !currentPuzzle) {
-    return (
-      <NoPuzzlesState
-        mode={trainingMode}
-        onModeChange={setTrainingMode}
-        onReload={() => {
-          void fetchPuzzles(trainingMode);
-        }}
-        isCompactLayout={isCompactLayout}
-      />
-    );
-  }
-
-  // Board is interactive while solving, or after puzzle is solved (for free play)
   const boardInteractive = state === "solving" || state === "rating" || (state === "correct" && !isAutoRevealing);
   const currentStage = getPuzzleStageMeta(currentPuzzle);
   const currentReason = getPuzzleReason(currentPuzzle, currentStage);
@@ -956,76 +772,155 @@ export default function PuzzleTrainer({ onOpenGameReview }: PuzzleTrainerProps) 
     viewerColor: currentPuzzle.player_color,
   };
   const solutionLineUci = getPuzzleSolutionLineUci(currentPuzzle);
-  const sessionProgress = puzzles.length > 0 ? ratedIds.size / puzzles.length : 0;
-  const sessionProgressPercent = Math.round(sessionProgress * 100);
+  const sessionProgressPercent = Math.round((ratedIds.size / Math.max(1, puzzles.length)) * 100);
   const currentAccuracy =
     currentPuzzle.times_seen > 0
       ? Math.round((currentPuzzle.times_correct / currentPuzzle.times_seen) * 100)
       : null;
   const onlyMoveGap =
-    currentPuzzle.eval_second_best === null ? null : Math.round(Math.abs(currentPuzzle.eval_best - currentPuzzle.eval_second_best));
-  const evalSwingLabel = `${(currentPuzzle.eval_drop / 100).toFixed(2)} pawns`;
+    currentPuzzle.eval_second_best === null
+      ? null
+      : Math.round(Math.abs(currentPuzzle.eval_best - currentPuzzle.eval_second_best));
+
   const focusCards = [
-    { label: "Swing", value: evalSwingLabel },
-    { label: "Best Move Gap", value: onlyMoveGap !== null ? `${(onlyMoveGap / 100).toFixed(2)}` : "Multi-choice" },
+    { label: "Swing", value: `${(currentPuzzle.eval_drop / 100).toFixed(2)}p` },
+    {
+      label: "Best Move Gap",
+      value: onlyMoveGap !== null ? `${(onlyMoveGap / 100).toFixed(2)}p` : "Multi",
+    },
     { label: "Clean Rate", value: currentAccuracy !== null ? `${currentAccuracy}%` : "New" },
     { label: "Next Check", value: currentDueLabel ?? "After rating" },
   ];
+
   const routeSummary =
     progressStats && progressStats.due_now > puzzles.length
-      ? `${progressStats.due_now} review-ready positions in your library. This batch loaded ${puzzles.length}.`
-      : `${puzzles.length} puzzle${puzzles.length === 1 ? "" : "s"} loaded in this batch.`;
-  const viewedMoves = playedMoves.slice(0, viewPly);
-  const isInPuzzleVariation =
-    isCorrect &&
-    (
-      viewedMoves.length > solutionLineUci.length ||
-      viewedMoves.some((move, idx) => solutionLineUci[idx] !== move)
-    );
+      ? `${progressStats.due_now} due in library · ${puzzles.length} loaded`
+      : `${puzzles.length} puzzle${puzzles.length === 1 ? "" : "s"} in this batch`;
 
   return (
-    <div
-      style={{
-        display: "flex",
-        flexDirection: isCompactLayout ? "column" : "row",
-        flex: 1,
-        overflow: "hidden",
-        minHeight: 0,
-      }}
-    >
-      {/* ── Board section ── */}
-      <section
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          alignItems: "center",
-          justifyContent: "flex-start",
-          flex: 1,
-          padding: "20px 20px 16px",
-          gap: "12px",
-          minWidth: 0,
-          overflowY: "auto",
-          overflowX: "hidden",
-        }}
-      >
-        {inlineError && (
-          <div
-            style={{
-              width: "100%",
-              maxWidth: "min(900px, calc(100vh - 220px))",
-              padding: "10px 12px",
-              borderRadius: "8px",
-              border: "1px solid rgba(200,120,50,0.32)",
-              background: "rgba(200,120,50,0.1)",
-              color: "#f3c28a",
-              fontSize: "12px",
-              lineHeight: 1.4,
-            }}
-          >
-            {inlineError}
+    <div className="flex flex-1 min-h-0 flex-col lg:flex-row overflow-hidden">
+      {/* Main Board Area */}
+      <section className="flex flex-1 flex-col items-center justify-start gap-3 overflow-y-auto px-4 py-4 min-w-0">
+        {/* Filter Bar & Streak Pill */}
+        <div className="flex w-full max-w-[min(680px,calc(100vh-220px))] flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowFilters((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+                showFilters ||
+                phaseFilter !== "all" ||
+                colorFilter !== "all" ||
+                motifFilter !== "all" ||
+                kindFilter !== "all" ||
+                openingFilter !== "all"
+                  ? "border-[var(--accent)]/45 bg-[var(--accent-dim)] text-[var(--accent)]"
+                  : "border-[var(--border)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+              }`}
+            >
+              <Filter className="h-3.5 w-3.5" /> Filters
+            </button>
+            {cleanStreak > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-[var(--orange)]/35 bg-[var(--orange-dim)] px-2.5 py-0.5 text-[11px] font-bold text-[var(--orange)]">
+                <Flame className="h-3.5 w-3.5" /> {cleanStreak} streak
+              </span>
+            )}
+            {currentPuzzle.opening_eco && (
+              <span className="hidden sm:inline-flex items-center rounded-full border border-[var(--border)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-[11px] text-[var(--text-secondary)] max-w-[260px] truncate">
+                {currentPuzzle.opening_eco} · {currentPuzzle.opening_name}
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap gap-1">
+            {(currentPuzzle.motifs ?? []).slice(0, 3).map((m) => {
+              const meta = MOTIF_META[m] ?? { label: m, color: "var(--accent)" };
+              return (
+                <span
+                  key={m}
+                  style={{ color: meta.color, borderColor: `${meta.color}44` }}
+                  className="rounded-full border bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-bold"
+                >
+                  {meta.label}
+                </span>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Collapsible Filter Controls */}
+        {showFilters && (
+          <div className="grid w-full max-w-[min(680px,calc(100vh-220px))] grid-cols-2 sm:grid-cols-3 gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] p-3 text-xs">
+            <div>
+              <label className="text-[10px] uppercase text-[var(--text-muted)] font-bold">Phase</label>
+              <select
+                value={phaseFilter}
+                onChange={(e) => setPhaseFilter(e.target.value as PuzzlePhase | "all")}
+                className="mt-1 w-full rounded-md border border-[var(--border)] bg-[#141310] px-2 py-1.5 text-xs"
+              >
+                <option value="all">All Phases</option>
+                <option value="opening">Opening</option>
+                <option value="middlegame">Middlegame</option>
+                <option value="endgame">Endgame</option>
+              </select>
+            </div>
+            <div>
+              <label className="text-[10px] uppercase text-[var(--text-muted)] font-bold">Color</label>
+              <select
+                value={colorFilter}
+                onChange={(e) => setColorFilter(e.target.value as "white" | "black" | "all")}
+                className="mt-1 w-full rounded-md border border-[var(--border)] bg-[#141310] px-2 py-1.5 text-xs"
+              >
+                <option value="all">Both Sides</option>
+                <option value="white">White</option>
+                <option value="black">Black</option>
+              </select>
+            </div>
+            <div>
+              <label className="text-[10px] uppercase text-[var(--text-muted)] font-bold">Type</label>
+              <select
+                value={kindFilter}
+                onChange={(e) => setKindFilter(e.target.value as PuzzleTrainingKind | "all")}
+                className="mt-1 w-full rounded-md border border-[var(--border)] bg-[#141310] px-2 py-1.5 text-xs"
+              >
+                <option value="all">Strict + Practice</option>
+                <option value="strict">Strict Only</option>
+                <option value="practice">Practice Only</option>
+              </select>
+            </div>
+            <div>
+              <label className="text-[10px] uppercase text-[var(--text-muted)] font-bold">Motif</label>
+              <select
+                value={motifFilter}
+                onChange={(e) => setMotifFilter(e.target.value)}
+                className="mt-1 w-full rounded-md border border-[var(--border)] bg-[#141310] px-2 py-1.5 text-xs"
+              >
+                <option value="all">All Motifs</option>
+                {Object.entries(MOTIF_META).map(([k, v]) => (
+                  <option key={k} value={k}>
+                    {v.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="col-span-2">
+              <label className="text-[10px] uppercase text-[var(--text-muted)] font-bold">Opening</label>
+              <select
+                value={openingFilter}
+                onChange={(e) => setOpeningFilter(e.target.value)}
+                className="mt-1 w-full rounded-md border border-[var(--border)] bg-[#141310] px-2 py-1.5 text-xs"
+              >
+                <option value="all">All Openings</option>
+                {openingsList.map((o) => (
+                  <option key={o.name} value={o.name}>
+                    {o.eco ? `${o.eco} · ` : ""}{o.name} ({o.count})
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
         )}
-        {/* ── Top bar: puzzle count + status ── */}
+
         <PuzzleHeaderBar
           puzzle={currentPuzzle}
           phaseText={phaseLabel(currentPuzzle.phase)}
@@ -1039,31 +934,43 @@ export default function PuzzleTrainer({ onOpenGameReview }: PuzzleTrainerProps) 
           showPlayedMove={showPlayedMove}
           playedInGameLabel={playedInGameLabel}
           onTogglePlayedMove={() => setShowPlayedMove((prev) => !prev)}
-          onOpenAssociatedReview={currentPuzzle.game_id && onOpenGameReview ? () => onOpenGameReview(currentReviewTarget) : undefined}
+          onOpenAssociatedReview={
+            currentPuzzle.game_id && onOpenGameReview
+              ? () => onOpenGameReview(currentReviewTarget)
+              : undefined
+          }
         />
 
-        {/* ── Board ── */}
-        <div
-          style={{
-            width: "100%",
-            maxWidth: "min(900px, calc(100vh - 220px))",
-            boxShadow: "var(--shadow-board)",
-            borderRadius: "4px",
-            overflow: "visible",
-            position: "relative",
-          }}
-        >
-          {isInPuzzleVariation && (
-            <div
-              style={{
-                position: "absolute",
-                inset: 0,
-                background: "rgba(255,255,255,0.22)",
-                pointerEvents: "none",
-                zIndex: 4,
-                borderRadius: "6px",
-              }}
-            />
+        {/* Board + Promotion Modal */}
+        <div className="relative w-full max-w-[min(680px,calc(100vh-240px))] rounded-lg shadow-[var(--shadow-board)]">
+          {promotionPending && (
+            <div className="absolute inset-0 z-20 flex items-center justify-center rounded-lg bg-black/60 backdrop-blur-xs">
+              <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] p-4 flex flex-col items-center gap-3">
+                <span className="text-xs font-bold uppercase tracking-wider text-[var(--text-secondary)]">
+                  Promote to
+                </span>
+                <div className="flex gap-2">
+                  {(["q", "r", "b", "n"] as const).map((p) => {
+                    const wSym = { q: "♕", r: "♖", b: "♗", n: "♘" };
+                    const bSym = { q: "♛", r: "♜", b: "♝", n: "♞" };
+                    return (
+                      <button
+                        key={p}
+                        type="button"
+                        onClick={() => {
+                          const pending = promotionPending;
+                          setPromotionPending(null);
+                          executeMoveUci(`${pending.orig}${pending.dest}${p}`);
+                        }}
+                        className="flex h-14 w-14 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] text-3xl hover:border-[var(--green)]"
+                      >
+                        {promotionPending.color === "w" ? wSym[p] : bSym[p]}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
           )}
           <ChessBoard
             fen={displayFen}
@@ -1071,240 +978,116 @@ export default function PuzzleTrainer({ onOpenGameReview }: PuzzleTrainerProps) 
             interactive={boardInteractive}
             onMove={handleMove}
             lastMove={displayLastMove}
-            showCoordinates
-            shapes={isCorrect ? engineShapes : []}
+            showCoordinates={prefs.showCoordinates}
+            theme={prefs.boardTheme}
+            highlightSquare={highlightSquare}
+            shapes={boardShapes}
             annotation={boardAnnotation}
           />
         </div>
 
-        {/* ── Feedback + solution line banner ── */}
+        {/* Solution line banner */}
         {isCorrect && (
-          <div
-            style={{
-              width: "100%",
-              maxWidth: "min(900px, calc(100vh - 220px))",
-              display: "flex",
-              alignItems: "flex-start",
-              gap: "10px",
-              padding: "10px 14px",
-              borderRadius: "7px",
-              background: "rgba(134,166,102,0.08)",
-              border: "1px solid rgba(134,166,102,0.25)",
-            }}
-          >
-            <svg
-              width="15"
-              height="15"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="var(--green)"
-              strokeWidth="2.5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-              style={{ flexShrink: 0, marginTop: "1px" }}
-            >
-              <polyline points="20 6 9 17 4 12"/>
-            </svg>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div
-                style={{
-                  fontSize: "12px",
-                  fontWeight: 700,
-                  color: "var(--green)",
-                  marginBottom: "4px",
-                }}
-              >
+          <div className="flex w-full max-w-[min(680px,calc(100vh-240px))] items-start gap-2.5 rounded-xl border border-[var(--green)]/30 bg-[var(--green-dim)] px-3.5 py-2.5 text-xs">
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[var(--green)]" />
+            <div className="flex-1">
+              <div className="font-bold text-[var(--green)]">
                 Best move: {currentPuzzle.solution_san}
               </div>
-              {currentPuzzle.solution_line_san.length > 0 && (
-                <div
-                  style={{
-                    display: "flex",
-                    flexWrap: "wrap",
-                    gap: "4px",
-                    alignItems: "center",
-                  }}
-                >
-                  <span style={{ fontSize: "11px", color: "var(--text-muted)", marginRight: "2px" }}>
-                    Line:
-                  </span>
+              {solutionLineUci.length > 0 && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1">
                   {currentPuzzle.solution_line_san.map((san, i) => (
                     <button
                       key={i}
+                      type="button"
                       onClick={() => setViewPly(i + 1)}
-                      style={{
-                        padding: "1px 6px",
-                        borderRadius: "4px",
-                        background: i < viewPly
-                          ? "rgba(134,166,102,0.15)"
-                          : "var(--bg-elevated)",
-                        border: `1px solid ${i < viewPly ? "rgba(134,166,102,0.3)" : "var(--border)"}`,
-                        fontSize: "12px",
-                        fontFamily: "monospace",
-                        fontWeight: 600,
-                        color: i < viewPly ? "var(--green)" : "var(--text-muted)",
-                        transition: "background 300ms, color 300ms",
-                        cursor: "pointer",
-                      }}
+                      className={`rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold border ${
+                        i < viewPly
+                          ? "border-[var(--green)]/40 bg-[var(--green)]/15 text-[var(--green)]"
+                          : "border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--text-muted)]"
+                      }`}
                     >
                       {san}
                     </button>
                   ))}
-                  {viewPly < playedMoves.length && (
-                    <span style={{ fontSize: "11px", color: "var(--orange)", marginLeft: "4px", opacity: 0.8 }}>
-                      (Viewing history)
-                    </span>
-                  )}
                 </div>
               )}
             </div>
           </div>
         )}
 
+        {/* FSRS 4-Button Rating */}
         {isRating && (
-          <PuzzleRatingPanel
-            hoveredSrs={hoveredSrs}
-            onHover={setHoveredSrs}
-            onRate={(choice) => {
-              void handleSrsRating(choice);
-            }}
-            onRetry={retryPuzzle}
-            compact={isCompactLayout}
-          />
-        )}
-
-        {/* ── Controls ── */}
-        <div
-          style={{
-            width: "100%",
-            maxWidth: "min(900px, calc(100vh - 220px))",
-            display: "flex",
-            flexDirection: "column",
-            gap: "10px",
-          }}
-        >
-          {currentPuzzle.game_id && onOpenGameReview && (
-            <button
-              type="button"
-              onClick={() => onOpenGameReview(currentReviewTarget)}
-              style={{
-                alignSelf: "flex-start",
-                padding: "8px 12px",
-                borderRadius: "7px",
-                border: "1px solid rgba(129,182,76,0.3)",
-                background: "rgba(129,182,76,0.12)",
-                color: "#81b64c",
-                fontSize: "12px",
-                fontWeight: 700,
-                cursor: "pointer",
-                fontFamily: "inherit",
-              }}
-            >
-              Open associated game review
-            </button>
-          )}
-
-          {/* Solving phase: reveal + skip + (try again on wrong) */}
-          {(isSolving || isWrong) && (
-            <div style={{ display: "flex", gap: "8px" }}>
-              {isWrong && (
-                <button
-                  onClick={retryPuzzle}
-                  style={{
-                    padding: "9px 14px",
-                    borderRadius: "7px",
-                    border: "1px solid rgba(200,120,50,0.4)",
-                    background: "rgba(200,120,50,0.1)",
-                    color: "var(--orange)",
-                    fontSize: "13px",
-                    fontWeight: 600,
-                    cursor: "pointer",
-                    fontFamily: "inherit",
-                    transition: "background var(--transition-fast)",
-                    whiteSpace: "nowrap",
-                  }}
-                  onMouseEnter={(e) => {
-                    (e.currentTarget as HTMLButtonElement).style.background = "rgba(200,120,50,0.2)";
-                  }}
-                  onMouseLeave={(e) => {
-                    (e.currentTarget as HTMLButtonElement).style.background = "rgba(200,120,50,0.1)";
-                  }}
-                >
-                  Try again
-                </button>
-              )}
+          <div className="w-full max-w-[min(680px,calc(100vh-240px))] rounded-xl border border-[var(--green)]/30 bg-[var(--bg-surface)] p-3.5 flex flex-col gap-2.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-bold uppercase tracking-wider text-[var(--accent)]">
+                Rate Recall (FSRS)
+              </span>
               <button
-                onClick={handleRevealSolution}
-                style={{
-                  flex: 1,
-                  padding: "9px 16px",
-                  borderRadius: "7px",
-                  border: "1px solid var(--border)",
-                  background: "var(--bg-elevated)",
-                  color: "var(--text-primary)",
-                  fontSize: "13px",
-                  fontWeight: 600,
-                  cursor: "pointer",
-                  fontFamily: "inherit",
-                  transition: "background var(--transition-fast)",
-                  justifyContent: "center",
-                  display: "flex",
-                  alignItems: "center",
-                }}
-                onMouseEnter={(e) => {
-                  (e.currentTarget as HTMLButtonElement).style.background = "var(--bg-hover)";
-                }}
-                onMouseLeave={(e) => {
-                  (e.currentTarget as HTMLButtonElement).style.background = "var(--bg-elevated)";
-                }}
+                type="button"
+                onClick={retryPuzzle}
+                className="inline-flex items-center gap-1 rounded border border-[var(--border)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               >
-                Reveal Solution
-              </button>
-              <button
-                onClick={() => setCurrentIndex((prev) => prev + 1)}
-                style={{
-                  padding: "9px 14px",
-                  borderRadius: "7px",
-                  border: "1px solid var(--border)",
-                  background: "transparent",
-                  color: "var(--text-muted)",
-                  fontSize: "13px",
-                  cursor: "pointer",
-                  fontFamily: "inherit",
-                  transition: "color var(--transition-fast)",
-                }}
-                onMouseEnter={(e) => {
-                  (e.currentTarget as HTMLButtonElement).style.color = "var(--text-primary)";
-                }}
-                onMouseLeave={(e) => {
-                  (e.currentTarget as HTMLButtonElement).style.color = "var(--text-muted)";
-                }}
-              >
-                Skip
+                <RotateCcw className="h-3 w-3" /> Retry
               </button>
             </div>
-          )}
+            <div className="grid grid-cols-4 gap-2">
+              {FSRS_BUTTONS.map((btn, i) => (
+                <button
+                  key={btn.key}
+                  type="button"
+                  onMouseEnter={() => setHoveredSrs(i)}
+                  onMouseLeave={() => setHoveredSrs(null)}
+                  onClick={() => void handleSrsRating(btn.key)}
+                  style={{
+                    background: hoveredSrs === i ? btn.hoverBg : btn.bg,
+                    borderColor: btn.border,
+                    color: btn.color,
+                  }}
+                  className="flex flex-col items-center justify-center rounded-lg border py-2.5 px-2 transition"
+                >
+                  <span className="text-xs font-extrabold">{btn.label}</span>
+                  <span className="text-[10px] opacity-80">
+                    {currentPuzzle.fsrs_previews?.[btn.key] ?? ""} [{btn.shortcut}]
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
-
-
-        </div>
+        {/* Solving controls */}
+        {(isSolving || isWrong) && (
+          <div className="flex w-full max-w-[min(680px,calc(100vh-240px))] gap-2">
+            <button
+              type="button"
+              onClick={() => setHintLevel((h) => (h < 2 ? ((h + 1) as 0 | 1 | 2) : 2))}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              title="Keyboard shortcut: H"
+            >
+              <Lightbulb className="h-3.5 w-3.5 text-[var(--accent)]" />
+              {hintLevel === 0 ? "Hint (Piece)" : hintLevel === 1 ? "Hint (Arrow)" : "Shown"}
+            </button>
+            <button
+              type="button"
+              onClick={handleRevealSolution}
+              className="flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)] px-4 py-2.5 text-xs font-bold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+            >
+              Reveal Solution
+            </button>
+            <button
+              type="button"
+              onClick={() => setCurrentIndex((prev) => prev + 1)}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] px-3.5 py-2.5 text-xs font-semibold text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            >
+              <SkipForward className="h-3.5 w-3.5" /> Skip
+            </button>
+          </div>
+        )}
       </section>
 
-      {/* ── Sidebar: Right analysis + puzzle queue ── */}
-      <aside
-        style={{
-          width: isCompactLayout ? "100%" : "380px",
-          flexShrink: 0,
-          display: "flex",
-          flexDirection: "column",
-          borderLeft: isCompactLayout ? "none" : "1px solid #3c3a38",
-          borderTop: isCompactLayout ? "1px solid #3c3a38" : "none",
-          background: "#262421",
-          overflow: "hidden",
-          color: "#ffffff"
-        }}
-      >
+      {/* Right Sidebar */}
+      <aside className="w-full lg:w-[370px] shrink-0 flex flex-col border-t lg:border-t-0 lg:border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
         <PuzzleProgressSection
           progressStats={progressStats}
           trainingMode={trainingMode}
@@ -1318,61 +1101,37 @@ export default function PuzzleTrainer({ onOpenGameReview }: PuzzleTrainerProps) 
           focusCards={focusCards}
           compactModeSelector
         />
+
         {!isCompactLayout && isRating && (
-          <div style={{ display: "flex", flexDirection: "column", padding: "16px", gap: "16px", borderBottom: "1px solid #3c3a38" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: "6px", paddingBottom: "8px", borderBottom: "1px solid #3c3a38" }}>
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#bbb" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
-              </svg>
-              <span style={{ fontSize: "14px", fontWeight: 700, color: "#fff" }}>Live Analysis</span>
+          <div className="border-b border-[var(--border-subtle)] p-3.5 flex flex-col gap-2">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                SF18 Analysis
+              </span>
+              <span className="font-mono text-[var(--green)]">
+                {engineDepth > 0 ? `d${engineDepth}` : engineSearching ? "…" : "—"}
+              </span>
             </div>
-
-            <div style={{ background: "#1a1917", border: "1px solid #3c3a38", borderRadius: "8px", overflow: "hidden", display: "flex", flexDirection: "column" }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "8px 12px", borderBottom: "1px solid #3c3a38", background: "rgba(0,0,0,0.15)" }}>
-                <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                  <span style={{ width: "6px", height: "6px", borderRadius: "50%", background: engineSearching ? "#81b64c" : "#444", animation: engineSearching ? "cgPulse 1.4s ease-in-out infinite" : "none" }} />
-                  <span style={{ fontSize: "11px", fontWeight: 700, color: "#aaa", letterSpacing: "0.06em" }}>SF18</span>
-                </div>
-                <span style={{ fontSize: "11px", color: engineDepth > 0 ? "#81b64c" : "#555", fontVariantNumeric: "tabular-nums" }}>
-                  {engineDepth > 0 ? `depth ${engineDepth}` : "loading…"}
+            {engineLines.slice(0, 3).map((line, idx) => (
+              <button
+                key={idx}
+                type="button"
+                onClick={() => {
+                  const next = [...playedMoves, ...(line.pvUci.length > 0 ? line.pvUci : [line.move])];
+                  setPlayedMoves(next);
+                  setViewPly(next.length);
+                }}
+                className="flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[#141310] px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+              >
+                <span className="w-12 rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-center font-mono text-[11px] font-bold">
+                  {formatEvalPt(line.score)}
                 </span>
-              </div>
-              
-              <div style={{ display: "flex", flexDirection: "column" }}>
-                {(engineSearching && engineDepth < 6 ? [null, null, null] as (null)[] : engineLines.slice(0, 3)).map((line, idx) =>
-                  line ? (
-                    <div
-                      key={idx}
-                      onClick={() => handleApplyEngineLine(line.pvUci.length > 0 ? line.pvUci : [line.move])}
-                      style={{
-                        display: "flex", alignItems: "center", gap: "8px", padding: "8px 12px",
-                        background: idx === 0 ? "rgba(129,182,76,0.07)" : "transparent",
-                        borderBottom: idx < 2 ? "1px solid #3c3a38" : "none",
-                        cursor: "pointer", transition: "background 0.15s ease",
-                      }}
-                      onMouseEnter={e => { (e.currentTarget as HTMLDivElement).style.background = idx === 0 ? "rgba(129,182,76,0.13)" : "rgba(255,255,255,0.04)"; }}
-                      onMouseLeave={e => { (e.currentTarget as HTMLDivElement).style.background = idx === 0 ? "rgba(129,182,76,0.07)" : "transparent"; }}
-                    >
-                      <div style={{ background: line.score >= 0 ? "#ececea" : "#1a1917", color: line.score >= 0 ? "#111" : "#ccc", padding: "2px 6px", borderRadius: "4px", fontSize: "12px", fontWeight: 800, minWidth: "48px", textAlign: "center", flexShrink: 0, border: "1px solid rgba(255,255,255,0.07)" }}>
-                        {formatEvalPt(line.score)}
-                      </div>
-                      <div style={{ overflow: "hidden", flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: "1px" }}>
-                        <span style={{ fontWeight: 800, fontSize: "13px", color: idx === 0 ? "#fff" : "#ccc" }}>{line.san}</span>
-                        <span style={{ fontSize: "11px", color: "#666", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                          {line.pv.split(" ").slice(1).join(" ")}
-                        </span>
-                      </div>
-                    </div>
-                  ) : (
-                    <div key={idx} style={{ display: "flex", alignItems: "center", gap: "8px", padding: "8px 12px", borderBottom: idx < 2 ? "1px solid #3c3a38" : "none" }}>
-                      <div style={{ width: "48px", height: "20px", borderRadius: "4px", background: "linear-gradient(90deg, #2c2b29 25%, #3a3836 50%, #2c2b29 75%)", backgroundSize: "200% 100%", animation: "shimmer 1.5s infinite", flexShrink: 0 }} />
-                      <div style={{ flex: 1, height: "12px", borderRadius: "3px", background: "linear-gradient(90deg, #2c2b29 25%, #3a3836 50%, #2c2b29 75%)", backgroundSize: "200% 100%", animation: "shimmer 1.5s infinite 0.2s" }} />
-                    </div>
-                  )
-                )}
-              </div>
-            </div>
-
+                <span className="font-bold text-xs text-[var(--text-primary)]">{line.san}</span>
+                <span className="truncate text-[11px] text-[var(--text-muted)]">
+                  {line.pv.split(" ").slice(1).join(" ")}
+                </span>
+              </button>
+            ))}
           </div>
         )}
 
@@ -1384,55 +1143,26 @@ export default function PuzzleTrainer({ onOpenGameReview }: PuzzleTrainerProps) 
           onSelectIndex={setCurrentIndex}
         />
 
-        {/* Experimental: reset SRS */}
-        <div style={{ padding: "10px 14px", borderTop: "1px solid #3c3a38", flexShrink: 0 }}>
+        <div className="border-t border-[var(--border-subtle)] px-3 py-2 flex justify-end">
           <button
+            type="button"
             disabled={resetting}
             onClick={async () => {
-              if (!confirm("Reset all puzzle cooldowns? This clears your SRS progress.")) return;
+              if (!confirm("Reset ALL FSRS puzzle schedules back to unseen? This cannot be undone.")) return;
               setResetting(true);
               try {
                 await fetch("/api/puzzles", {
                   method: "DELETE",
-                  headers: { ...(await getClientAuthHeaders()) },
+                  headers: await getClientAuthHeaders(),
                 });
-                // Reload puzzles
-                window.location.reload();
-              } catch {
+                await fetchPuzzles(trainingMode);
+              } finally {
                 setResetting(false);
               }
             }}
-            style={{
-              width: "100%",
-              padding: "6px 10px",
-              borderRadius: "5px",
-              border: "1px dashed #3c3a38",
-              background: "transparent",
-              color: "#5a5856",
-              fontSize: "11px",
-              cursor: resetting ? "not-allowed" : "pointer",
-              fontFamily: "inherit",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: "5px",
-              transition: "color 150ms, border-color 150ms",
-            }}
-            onMouseEnter={(e) => {
-              if (!resetting) {
-                (e.currentTarget as HTMLButtonElement).style.color = "#f05149";
-                (e.currentTarget as HTMLButtonElement).style.borderColor = "rgba(240,81,73,0.4)";
-              }
-            }}
-            onMouseLeave={(e) => {
-              (e.currentTarget as HTMLButtonElement).style.color = "#5a5856";
-              (e.currentTarget as HTMLButtonElement).style.borderColor = "#3c3a38";
-            }}
+            className="text-[11px] text-[var(--text-muted)] hover:text-[var(--red)]"
           >
-            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>
-            </svg>
-            {resetting ? "Resetting…" : "⚗ Experimental: Reset SRS"}
+            {resetting ? "Resetting…" : "Reset FSRS progress"}
           </button>
         </div>
       </aside>

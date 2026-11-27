@@ -97,10 +97,10 @@ export async function POST(request: Request): Promise<Response> {
     order,
   });
 
-  if (gameIds.length > 0 && rows.some((row) => row.status === "analyzed")) {
+  if (gameIds.length > 0 && !forceRequeue && rows.some((row) => row.status === "analyzed")) {
     return Response.json(
       {
-        error: "Selected game is already analyzed.",
+        error: "Selected game is already analyzed. Pass forceRequeue=true to re-analyze.",
         selected: rows.length,
         queued: 0,
         queueUnavailable: false,
@@ -130,7 +130,8 @@ export async function POST(request: Request): Promise<Response> {
     const batch = rows.slice(i, i + ENQUEUE_CONCURRENCY);
     const results = await Promise.allSettled(
       batch.map(async (row) => {
-        const shouldForce = forceRequeue || row.status === "processing" || row.status === "failed";
+        const shouldForce =
+          forceRequeue || row.status === "processing" || row.status === "failed";
         if (shouldForce) {
           const reserved = await reserveForcedRequeueSlot(row.id);
           if (!reserved) {
@@ -139,8 +140,11 @@ export async function POST(request: Request): Promise<Response> {
           }
         }
 
-        const playerColor: "white" | "black" =
-          inferPlayerColor(row.white_username, row.black_username, normalizedViewerUsernames);
+        const playerColor: "white" | "black" = inferPlayerColor(
+          row.white_username,
+          row.black_username,
+          normalizedViewerUsernames
+        );
 
         const jobData: AnalyzeGameJobData = {
           gameId: row.id,

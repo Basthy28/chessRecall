@@ -1,11 +1,6 @@
 // ============================================================
-// Chess Recall SRS — Core TypeScript Interfaces
-// Mirrors Supabase table schema exactly.
+// Chess Recall — Core TypeScript Interfaces
 // ============================================================
-
-// ------------------------------------------------------------------
-// Enums
-// ------------------------------------------------------------------
 
 export type GameResult = "win" | "loss" | "draw";
 export type GameStatus = "pending" | "processing" | "analyzed" | "failed";
@@ -13,78 +8,140 @@ export type PuzzlePhase = "opening" | "middlegame" | "endgame";
 export type PuzzleStatus = "pending" | "validated" | "rejected";
 export type PuzzleTrainingKind = "strict" | "practice";
 export type PuzzleTrainingMode = "mixed" | "review" | "new" | "weak";
-export type SrsRating = 1 | 2 | 3 | 4 | 5; // Ease factor buckets
+export type FsrsRatingChoice = "again" | "hard" | "good" | "easy";
+export type SrsRating = 1 | 2 | 3 | 4 | 5;
 
-// ------------------------------------------------------------------
-// User
-// ------------------------------------------------------------------
+export type MoveClassification =
+  | "book"
+  | "brilliant"
+  | "great"
+  | "best"
+  | "excellent"
+  | "good"
+  | "inaccuracy"
+  | "mistake"
+  | "blunder"
+  | "miss";
+
+export interface FsrsFields {
+  fsrs_state: number;
+  fsrs_stability: number;
+  fsrs_difficulty: number;
+  fsrs_elapsed_days: number;
+  fsrs_scheduled_days: number;
+  fsrs_reps: number;
+  fsrs_lapses: number;
+  fsrs_learning_steps: number;
+}
 
 export interface User {
-  id: string; // uuid — Supabase Auth UID
+  id: string;
   lichess_username: string;
   lichess_rating: number | null;
-  created_at: string; // ISO 8601
+  created_at: string;
   last_synced_at: string | null;
 }
 
-// ------------------------------------------------------------------
-// Game  (raw game imported from Lichess)
-// ------------------------------------------------------------------
+export interface GameClassificationCounts {
+  brilliant: number;
+  great: number;
+  best: number;
+  excellent: number;
+  good: number;
+  inaccuracy: number;
+  mistake: number;
+  blunder: number;
+  miss: number;
+  book: number;
+}
+
+export interface GameAnalysisSummary {
+  whiteAccuracy: number;
+  blackAccuracy: number;
+  whiteCounts: GameClassificationCounts;
+  blackCounts: GameClassificationCounts;
+  totalMoves: number;
+}
+
+export interface StoredMoveAnnotation {
+  ply: number;
+  san: string;
+  uci: string;
+  turn: "w" | "b";
+  scoreWhite: number;
+  bestUci?: string;
+  bestSan?: string;
+  secondScoreWhite?: number;
+  classification: MoveClassification;
+  accuracy: number;
+}
 
 export interface Game {
-  id: string; // uuid
-  user_id: string; // FK → users.id
-  lichess_game_id: string; // e.g. "abcXYZ12"
-  pgn: string; // Full PGN string from Lichess API
+  id: string;
+  user_id: string;
+  lichess_game_id: string;
+  pgn: string;
   white_username: string;
   black_username: string;
   white_rating: number | null;
   black_rating: number | null;
   result: GameResult;
-  played_at: string; // ISO 8601
-  time_control: string; // e.g. "600+0", "180+2"
+  played_at: string;
+  time_control: string;
   status: GameStatus;
+  opening_eco?: string | null;
+  opening_name?: string | null;
+  white_accuracy?: number | null;
+  black_accuracy?: number | null;
+  analysis_summary?: GameAnalysisSummary | null;
+  annotations_json?: StoredMoveAnnotation[] | null;
   created_at: string;
 }
 
-// ------------------------------------------------------------------
-// Puzzle  (a single training position extracted from a Game)
-// ------------------------------------------------------------------
-
 export interface Puzzle {
-  id: string; // uuid
-  game_id: string; // FK → games.id
-  user_id: string; // FK → users.id
+  id: string;
+  game_id: string;
+  user_id: string;
 
-  // Position
-  fen: string; // FEN of the position *before* the blunder
-  blunder_move: string; // The move the user actually played (UCI notation, e.g. "e2e4")
-  solution_move: string; // Stockfish's #1 best move (UCI notation)
-  solution_san: string; // Human-readable SAN (e.g. "Nxf7+")
-  solution_line_uci: string[]; // Full refutation PV in UCI (up to 8 moves)
-  solution_line_san: string[]; // Full refutation PV in SAN (human-readable)
-  is_brilliant: boolean; // true when the correct move is a brilliant/sacrifice find
-  training_kind: PuzzleTrainingKind; // strict = forced/clear puzzle, practice = best practical correction
+  fen: string;
+  blunder_move: string;
+  solution_move: string;
+  solution_san: string;
+  solution_line_uci: string[];
+  solution_line_san: string[];
+  is_brilliant: boolean;
+  training_kind: PuzzleTrainingKind;
 
-  // Validation data (populated by Worker)
-  eval_before: number; // Centipawn eval before blunder
-  eval_after: number; // Centipawn eval after blunder (from the user's perspective)
-  eval_best: number; // Centipawn eval of the best move
-  eval_second_best: number | null; // CP eval of 2nd best move (for Only-Winning-Move check)
-  eval_drop: number; // Absolute drop: eval_before - eval_after  (always positive)
-  move_number: number; // Full-move number in the game
-  player_color: "white" | "black"; // Who blundered
+  eval_before: number;
+  eval_after: number;
+  eval_best: number;
+  eval_second_best: number | null;
+  eval_drop: number;
+  move_number: number;
+  player_color: "white" | "black";
   phase: PuzzlePhase;
 
-  // SRS scheduling (will be expanded in Phase 2)
+  opening_eco?: string | null;
+  opening_name?: string | null;
+  motifs?: string[];
+
   status: PuzzleStatus;
   times_seen: number;
   times_correct: number;
-  srs_due_at: string | null; // ISO 8601 — null = never shown yet
-  srs_ease: number; // SM-2 ease factor, starts at 2.5
+  srs_due_at: string | null;
+  srs_ease: number;
   last_reviewed_at: string | null;
 
-  // Associated game metadata (joined when useful for UI)
+  fsrs_state?: number;
+  fsrs_stability?: number;
+  fsrs_difficulty?: number;
+  fsrs_elapsed_days?: number;
+  fsrs_scheduled_days?: number;
+  fsrs_reps?: number;
+  fsrs_lapses?: number;
+  fsrs_learning_steps?: number;
+  fsrs_previews?: Record<FsrsRatingChoice, string>;
+
   game_lichess_id?: string | null;
   game_white_username?: string | null;
   game_black_username?: string | null;
@@ -107,43 +164,212 @@ export interface PuzzleProgressStats {
   accuracy: number;
 }
 
-// ------------------------------------------------------------------
-// MoveAnnotation  (per-move classification from worker analysis)
-// ------------------------------------------------------------------
-
-export type MoveClassification =
-  | "book"      // 📖 — opening theory move confirmed by Lichess explorer
-  | "brilliant" // !! — best move AND non-obvious sacrifice / only-winning-move
-  | "great"     // !  — not top-1 but nearly as good, non-obvious
-  | "best"      // ★  — engine's top choice (delta < 0.02)
-  | "excellent" // !  — very close to best (0.02–0.05)
-  | "good"      // ✓  — acceptable (0.05–0.10)
-  | "inaccuracy"// ?! — noticeable slip (0.10–0.20)
-  | "mistake"   // ?  — clear error (0.20–0.30)
-  | "blunder"   // ?? — big mistake (≥ 0.30)
-  | "miss";     // ✖  — missed a clearly winning opportunity
-
 export interface MoveAnnotation {
   id: string;
   game_id: string;
   user_id: string;
-  ply: number;          // 1-indexed ply
+  ply: number;
   move_uci: string;
   move_san: string;
   fen_before: string;
-  eval_best_cp: number;   // Stockfish best score (side-to-move perspective, cp)
-  eval_played_cp: number; // Score after the played move (side-to-move next, negated)
-  win_before: number;     // win% before move (0–1), from side-to-move
-  win_after: number;      // win% after move (0–1), from same side
+  eval_best_cp: number;
+  eval_played_cp: number;
+  win_before: number;
+  win_after: number;
   classification: MoveClassification;
   is_miss: boolean;
   depth: number;
   created_at: string;
 }
 
-// ------------------------------------------------------------------
-// Lichess API Response shapes (subset we care about)
-// ------------------------------------------------------------------
+export interface Repertoire {
+  id: string;
+  user_id: string;
+  name: string;
+  color: "white" | "black";
+  description: string;
+  source: "custom" | "pgn" | "lichess-study" | "curated";
+  total_positions?: number;
+  trainable_moves?: number;
+  due_count?: number;
+  new_count?: number;
+  mastered_count?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RepertoireNode {
+  id: string;
+  repertoire_id: string;
+  user_id: string;
+  parent_id: string | null;
+  fen: string;
+  parent_fen: string;
+  move_uci: string;
+  move_san: string;
+  ply: number;
+  is_user_move: boolean;
+  comment: string;
+  nag: string | null;
+  opening_eco: string | null;
+  opening_name: string | null;
+  times_seen: number;
+  times_correct: number;
+  srs_due_at: string | null;
+  last_reviewed_at: string | null;
+  fsrs_state: number;
+  fsrs_stability: number;
+  fsrs_difficulty: number;
+  fsrs_elapsed_days: number;
+  fsrs_scheduled_days: number;
+  fsrs_reps: number;
+  fsrs_lapses: number;
+  fsrs_learning_steps: number;
+  fsrs_previews?: Record<FsrsRatingChoice, string>;
+}
+
+export interface RepertoireTrainCard {
+  node: RepertoireNode;
+  repertoire_name: string;
+  repertoire_color: "white" | "black";
+  line_moves: Array<{ move_uci: string; move_san: string; fen: string; ply: number; comment: string }>;
+}
+
+export interface OpeningLeak {
+  repertoire_id: string;
+  repertoire_name: string;
+  repertoire_color: "white" | "black";
+  game_id: string;
+  played_at: string;
+  opponent: string;
+  game_result: GameResult;
+  ply: number;
+  move_number: number;
+  fen: string;
+  expected_uci: string;
+  expected_san: string;
+  played_uci: string;
+  played_san: string;
+  opening_name: string | null;
+}
+
+export interface OpeningMistakeItem {
+  puzzle_id: string;
+  game_id: string;
+  fen: string;
+  blunder_move: string;
+  blunder_san: string;
+  solution_move: string;
+  solution_san: string;
+  eval_drop: number;
+  move_number: number;
+  ply: number;
+  player_color: "white" | "black";
+  opening_eco: string | null;
+  opening_name: string | null;
+  opening_family: string;
+  opponent: string;
+  game_result: GameResult;
+  played_at: string;
+  times_seen: number;
+  times_correct: number;
+  fix_pgn: string | null;
+}
+
+export interface ExplorerMoveStat {
+  uci: string;
+  san: string;
+  white: number;
+  draws: number;
+  black: number;
+  total: number;
+  averageRating?: number;
+  opening?: { eco: string; name: string } | null;
+}
+
+export interface ExplorerResponse {
+  fen: string;
+  opening: { eco: string; name: string } | null;
+  lichess: {
+    white: number;
+    draws: number;
+    black: number;
+    moves: ExplorerMoveStat[];
+  };
+  userGames: {
+    total: number;
+    wins: number;
+    draws: number;
+    losses: number;
+    moves: Array<{
+      uci: string;
+      san: string;
+      games: number;
+      wins: number;
+      draws: number;
+      losses: number;
+    }>;
+  };
+}
+
+export interface InsightsData {
+  summary: {
+    totalGames: number;
+    analyzedGames: number;
+    wins: number;
+    draws: number;
+    losses: number;
+    avgAccuracy: number | null;
+    totalPuzzles: number;
+    puzzlesDue: number;
+    puzzlesUnseen?: number;
+    puzzlesMastered: number;
+    repertoireDue: number;
+    repertoireMastered: number;
+    streakDays: number;
+    reviewedToday: number;
+    whiteStats?: { games: number; wins: number; draws: number; losses: number; avgAccuracy: number | null };
+    blackStats?: { games: number; wins: number; draws: number; losses: number; avgAccuracy: number | null };
+  };
+  openings: Array<{
+    eco: string;
+    name: string;
+    color: "white" | "black" | "mixed";
+    games: number;
+    wins: number;
+    draws: number;
+    losses: number;
+    avgAccuracy: number | null;
+    puzzlesCount: number;
+    avgEvalDrop: number | null;
+  }>;
+  phases: Array<{
+    phase: PuzzlePhase;
+    puzzles: number;
+    avgDrop: number;
+    accuracy: number;
+  }>;
+  motifs: Array<{
+    motif: string;
+    count: number;
+    accuracy: number;
+  }>;
+  activityHeatmap: Array<{
+    date: string;
+    count: number;
+    correct: number;
+  }>;
+  forecast: Array<{
+    dayOffset: number;
+    label: string;
+    puzzlesDue: number;
+    repertoireDue: number;
+  }>;
+  timeTrouble: {
+    lowClockBlunders: number;
+    normalClockBlunders: number;
+  };
+}
 
 export interface LichessGame {
   id: string;
@@ -151,7 +377,7 @@ export interface LichessGame {
   variant: { key: string };
   speed: string;
   perf: string;
-  createdAt: number; // Unix ms
+  createdAt: number;
   lastMoveAt: number;
   status: string;
   players: {
@@ -163,12 +389,8 @@ export interface LichessGame {
   clock?: { initial: number; increment: number };
 }
 
-// ------------------------------------------------------------------
-// BullMQ Job Payloads
-// ------------------------------------------------------------------
-
 export interface AnalyzeGameJobData {
-  gameId: string; // FK → games.id
+  gameId: string;
   userId: string;
   pgn: string;
   playerColor: "white" | "black";
@@ -180,19 +402,11 @@ export interface AnalyzeGameJobResult {
   puzzlesValidated: number;
 }
 
-// ------------------------------------------------------------------
-// Puzzle Validator Config  (tunable thresholds)
-// ------------------------------------------------------------------
-
 export interface PuzzleValidatorConfig {
-  /** Minimum centipawn drop to flag a move as a blunder */
-  minEvalDrop: number; // default: 150
-  /** Minimum centipawn gap between best and 2nd-best move (Only-Winning-Move rule) */
-  minSolutionGap: number; // default: 100
-  /** Stockfish analysis depth */
-  analysisDepth: number; // default: 20
-  /** Number of MultiPV lines to request (must be ≥ 2 for gap check) */
-  multiPv: number; // default: 2
+  minEvalDrop: number;
+  minSolutionGap: number;
+  analysisDepth: number;
+  multiPv: number;
 }
 
 export const DEFAULT_VALIDATOR_CONFIG: PuzzleValidatorConfig = {

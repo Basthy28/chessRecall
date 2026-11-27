@@ -1,64 +1,42 @@
-/* ================================================================
-   All @import rules must come first (CSS spec).
-   Chessground CSS MUST be global — do not move these to a component.
-   ================================================================ */
 @import "chessground/assets/chessground.base.css";
 @import "chessground/assets/chessground.brown.css";
 @import "chessground/assets/chessground.cburnett.css";
 @import "tailwindcss";
 
-/* ================================================================
-   App-wide design tokens — dark theme by default
-   ================================================================ */
 :root {
-  /* ── Color palette ── */
-  --bg-base: #161512;
-  --bg-surface: #1e1c1a;
-  --bg-elevated: #272421;
-  --bg-hover: #2e2b28;
-  --border: #3a3836;
-  --border-subtle: #2d2b29;
-  --text-primary: #bababa;
-  --text-secondary: #999790;
-  --text-muted: #7f7f7f;
-  --accent: #c0a060;
-  --accent-hover: #d4b573;
-  --accent-dim: rgba(192,160,96,0.12);
-  --green: #86a666;
-  --green-dim: rgba(134,166,102,0.15);
-  --red: #b94040;
-  --red-dim: rgba(185,64,64,0.15);
-  --orange: #c87832;
-  --orange-dim: rgba(200,120,50,0.15);
-  --teal: #4a9e8e;
-  --teal-dim: rgba(74,158,142,0.15);
-  --blue: #7b9ebd;
+  --bg-base: #12110f;
+  --bg-surface: #191815;
+  --bg-elevated: #22201d;
+  --bg-hover: #2c2925;
+  --border: #383530;
+  --border-subtle: #292622;
+  --text-primary: #eae6df;
+  --text-secondary: #aba59b;
+  --text-muted: #78726a;
+  --accent: #d4af63;
+  --accent-hover: #e5c37a;
+  --accent-dim: rgba(212, 175, 99, 0.14);
+  --green: #81b64c;
+  --green-dim: rgba(129, 182, 76, 0.16);
+  --red: #e5534b;
+  --red-dim: rgba(229, 83, 75, 0.15);
+  --orange: #e08a3c;
+  --orange-dim: rgba(224, 138, 60, 0.15);
+  --teal: #45a996;
+  --teal-dim: rgba(69, 169, 150, 0.15);
+  --blue: #6aa3d8;
 
-  /* ── Typography scale ── */
-  --font-xs: 11px;
-  --font-sm: 12px;
-  --font-base: 13px;
-  --font-md: 14px;
-  --font-lg: 16px;
-  --font-xl: 20px;
-  --font-2xl: 24px;
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.4);
+  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.5);
+  --shadow-lg: 0 12px 36px rgba(0, 0, 0, 0.65);
+  --shadow-board: 0 16px 48px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.06);
 
-  /* ── Shadows ── */
-  --shadow-sm: 0 1px 3px rgba(0,0,0,0.4), 0 1px 2px rgba(0,0,0,0.3);
-  --shadow-md: 0 4px 12px rgba(0,0,0,0.5), 0 2px 4px rgba(0,0,0,0.3);
-  --shadow-lg: 0 8px 28px rgba(0,0,0,0.65), 0 4px 8px rgba(0,0,0,0.4);
-  --shadow-board: 0 12px 40px rgba(0,0,0,0.7), 0 0 0 1px rgba(255,255,255,0.04);
-  --shadow-card: 0 2px 8px rgba(0,0,0,0.4), inset 0 1px 0 rgba(255,255,255,0.03);
-
-  /* ── Radius ── */
-  --radius-sm: 4px;
-  --radius-md: 7px;
-  --radius-lg: 10px;
-  --radius-xl: 14px;
-
-  /* ── Transitions ── */
-  --transition-fast: 120ms ease;
-  --transition-base: 180ms ease;
+  --radius-sm: 5px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --transition-fast: 130ms ease;
+  --transition-base: 200ms ease;
 }
 
 * {
@@ -66,104 +44,77 @@
 }
 
 body {
-  background: var(--bg-base);
+  background: radial-gradient(circle at 18% 0%, rgba(212, 175, 99, 0.055), transparent 38%),
+    radial-gradient(circle at 88% 12%, rgba(129, 182, 76, 0.045), transparent 36%),
+    var(--bg-base);
   color: var(--text-primary);
-  font-family: "Noto Sans", system-ui, Arial, sans-serif;
-  font-size: var(--font-base);
+  font-family: "Inter", "Noto Sans", system-ui, -apple-system, sans-serif;
+  font-size: 13.5px;
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
 
-/* ── Subtle grain texture overlay ── */
-body::before {
-  content: "";
-  pointer-events: none;
-  position: fixed;
-  inset: 0;
-  z-index: 9999;
-  opacity: 0.028;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.75' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='200' height='200' filter='url(%23n)' opacity='1'/%3E%3C/svg%3E");
-  background-repeat: repeat;
-}
-
-/* ── Scrollbar styling ── */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: var(--bg-surface);
+  background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: var(--border);
-  border-radius: 3px;
+  background: #3a3732;
+  border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #4e4c4a;
+  background: #524d46;
 }
 
-/* ── Selection color ── */
 ::selection {
-  background: rgba(192, 160, 96, 0.28);
+  background: rgba(212, 175, 99, 0.28);
   color: var(--text-primary);
 }
 
-/* ================================================================
-   Chessground container overrides — force proper sizing
-   ================================================================ */
 cg-container {
   width: 100% !important;
   height: 100% !important;
 }
 
-/* Chessground brown theme uses an SVG background on `cg-board`.
-   Override it directly to ensure tile colors actually change. */
 .chess-recall-board cg-board {
-  background-color: #f2d4a8;
+  background-color: var(--board-light, #ead9c0);
   background-image: repeating-conic-gradient(
-    #ad7a4f 0deg 90deg,
-    #f2d4a8 90deg 180deg,
-    #ad7a4f 180deg 270deg,
-    #f2d4a8 270deg 360deg
+    var(--board-dark, #8b6343) 0deg 90deg,
+    var(--board-light, #ead9c0) 90deg 180deg,
+    var(--board-dark, #8b6343) 180deg 270deg,
+    var(--board-light, #ead9c0) 270deg 360deg
   );
   background-size: 25% 25%;
 }
 
-.chess-recall-board coords {
-  color: rgba(33, 21, 12, 0.88);
-  font-weight: 800;
-  font-size: 18px;
-  text-shadow:
-    0 0 1px rgba(255, 255, 255, 0.28),
-    0 1px 0 rgba(0, 0, 0, 0.2);
+.chess-recall-board square.last-move {
+  background-color: rgba(212, 175, 99, 0.42) !important;
 }
 
-.games-layout {
-  display: grid;
-  grid-template-columns: minmax(360px, 1.2fr) minmax(280px, 0.8fr);
-  gap: 14px;
-  flex: 1;
-  min-height: 0;
+.chess-recall-board square.hint-square {
+  background-color: rgba(129, 182, 76, 0.5) !important;
+  box-shadow: inset 0 0 0 3px rgba(129, 182, 76, 0.95);
 }
 
-.games-review-board {
-  max-width: 560px;
-}
-
-@media (max-width: 900px) {
-  .games-layout {
-    grid-template-columns: 1fr;
+@keyframes shimmer {
+  0% {
+    background-position: -200% 0;
   }
-
-  .games-review-board {
-    max-width: 480px;
+  100% {
+    background-position: 200% 0;
   }
 }
 
-@media (max-width: 700px) {
-  .games-table-source {
-    display: none;
+@keyframes cgPulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
   }
 }
-

@@ -1,10 +1,6 @@
 /**
  * lichess.ts — Lichess API client
- *
- * Uses the native fetch API (Node 18+). No additional packages required.
- * Docs: https://lichess.org/api
  */
-
 import type { Game, GameResult, LichessGame } from "@/types";
 
 const LICHESS_BASE_URL = "https://lichess.org";
@@ -15,30 +11,24 @@ function isNonBulletGame(game: LichessGame): boolean {
   return speed !== "bullet" && perf !== "bullet";
 }
 
-// ── Public API ────────────────────────────────────────────────────────
-
-/**
- * Fetch up to `maxGames` recent games for a Lichess user.
- * The endpoint streams NDJSON (one JSON object per line).
- */
 export async function fetchUserGames(
   username: string,
-  maxGames: number = 50
+  maxGames: number = 100
 ): Promise<LichessGame[]> {
   const params = new URLSearchParams({
     max: String(maxGames),
     moves: "true",
     tags: "true",
-    clocks: "false",
+    clocks: "true",
     evals: "false",
-    opening: "false",
+    opening: "true",
     pgnInJson: "true",
   });
 
   const url = `${LICHESS_BASE_URL}/api/games/user/${encodeURIComponent(username)}?${params}`;
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 45_000); // 45s max
+  const timeout = setTimeout(() => controller.abort(), 45_000);
 
   let response: Response;
   try {
@@ -70,7 +60,6 @@ export async function fetchUserGames(
 
   const text = await response.text();
 
-  // Parse NDJSON: one JSON object per line, skip blank lines
   const games: LichessGame[] = text
     .split("\n")
     .filter((line) => line.trim().length > 0)
@@ -80,21 +69,17 @@ export async function fetchUserGames(
   return games;
 }
 
-/**
- * Map a LichessGame → our internal Game shape (minus id and created_at,
- * which are assigned by Supabase).
- */
 export function convertLichessGameToDbGame(
   lichessGame: LichessGame,
-  userId: string
+  userId: string,
+  viewerUsername?: string
 ): Omit<Game, "id" | "created_at"> {
-  const result = deriveResult(lichessGame);
+  const result = deriveResult(lichessGame, viewerUsername);
   const timeControl = deriveTimeControl(lichessGame);
 
   return {
     user_id: userId,
     lichess_game_id: lichessGame.id,
-    // .user can be absent for deleted accounts or anonymous opponents
     pgn: lichessGame.pgn ?? "",
     white_username: lichessGame.players.white.user?.name ?? "anonymous",
     black_username: lichessGame.players.black.user?.name ?? "anonymous",
@@ -107,10 +92,19 @@ export function convertLichessGameToDbGame(
   };
 }
 
-// ── Private helpers ───────────────────────────────────────────────────
-
-function deriveResult(game: LichessGame): GameResult {
+function deriveResult(game: LichessGame, viewerUsername?: string): GameResult {
   if (!game.winner) return "draw";
+  const normalizedViewer = viewerUsername?.trim().toLowerCase();
+  if (normalizedViewer) {
+    const whiteName = (game.players.white.user?.name ?? "").toLowerCase();
+    const blackName = (game.players.black.user?.name ?? "").toLowerCase();
+    if (blackName === normalizedViewer) {
+      return game.winner === "black" ? "win" : "loss";
+    }
+    if (whiteName === normalizedViewer) {
+      return game.winner === "white" ? "win" : "loss";
+    }
+  }
   return game.winner === "white" ? "win" : "loss";
 }
 
@@ -118,6 +112,5 @@ function deriveTimeControl(game: LichessGame): string {
   if (game.clock) {
     return `${game.clock.initial}+${game.clock.increment}`;
   }
-  // Fall back to speed/perf label when no clock data is present
   return game.speed ?? game.perf ?? "unknown";
 }

@@ -1,14 +1,30 @@
 import { Pool } from "pg";
-import type { Game, GameStatus, Puzzle, PuzzleProgressStats, PuzzleTrainingMode } from "@/types";
+import {
+  choiceToNumericRating,
+  computeNextFsrsState,
+  previewFsrsIntervals,
+} from "@/lib/fsrs";
+import type {
+  FsrsRatingChoice,
+  Game,
+  GameAnalysisSummary,
+  GameResult,
+  GameStatus,
+  Puzzle,
+  PuzzlePhase,
+  PuzzleProgressStats,
+  PuzzleTrainingKind,
+  PuzzleTrainingMode,
+  StoredMoveAnnotation,
+} from "@/types";
 
 type Platform = "lichess" | "chess.com" | "all";
-type SrsChoice = "hard" | "good" | "easy";
 type SyncPlatform = "lichess" | "chess.com";
 
 let poolSingleton: Pool | null = null;
 let schemaReady: Promise<void> | null = null;
 
-function getPool(): Pool {
+export function getPool(): Pool {
   if (poolSingleton) return poolSingleton;
   const connectionString = process.env.DATABASE_URL?.trim();
   if (!connectionString) {
@@ -23,7 +39,7 @@ function getPool(): Pool {
   return poolSingleton;
 }
 
-async function ensureSchema(): Promise<void> {
+export async function ensureSchema(): Promise<void> {
   if (schemaReady) return schemaReady;
   schemaReady = (async () => {
     const pool = getPool();
@@ -74,11 +90,6 @@ async function ensureSchema(): Promise<void> {
         CONSTRAINT puzzles_game_fk FOREIGN KEY (game_id) REFERENCES games(id) ON DELETE CASCADE
       );
 
-      CREATE INDEX IF NOT EXISTS games_user_played_at_idx ON games (user_id, played_at DESC, id DESC);
-      CREATE INDEX IF NOT EXISTS games_user_id_status_idx ON games (user_id, status);
-      CREATE INDEX IF NOT EXISTS puzzles_user_id_srs_due_at_idx ON puzzles (user_id, srs_due_at);
-      CREATE INDEX IF NOT EXISTS puzzles_game_id_idx ON puzzles (game_id);
-
       CREATE TABLE IF NOT EXISTS import_sync_cooldowns (
         user_id uuid NOT NULL,
         platform text NOT NULL CHECK (platform IN ('lichess','chess.com')),
@@ -87,14 +98,94 @@ async function ensureSchema(): Promise<void> {
         PRIMARY KEY (user_id, platform, username)
       );
 
-      CREATE INDEX IF NOT EXISTS import_sync_cooldowns_last_synced_at_idx
-      ON import_sync_cooldowns (last_synced_at DESC);
+      ALTER TABLE games ADD COLUMN IF NOT EXISTS opening_eco text;
+      ALTER TABLE games ADD COLUMN IF NOT EXISTS opening_name text;
+      ALTER TABLE games ADD COLUMN IF NOT EXISTS white_accuracy real;
+      ALTER TABLE games ADD COLUMN IF NOT EXISTS black_accuracy real;
+      ALTER TABLE games ADD COLUMN IF NOT EXISTS analysis_summary jsonb;
+      ALTER TABLE games ADD COLUMN IF NOT EXISTS annotations_json jsonb;
+
+      ALTER TABLE puzzles ADD COLUMN IF NOT EXISTS training_kind text NOT NULL DEFAULT 'strict';
+      ALTER TABLE puzzles ADD COLUMN IF NOT EXISTS opening_eco text;
+      ALTER TABLE puzzles ADD COLUMN IF NOT EXISTS opening_name text;
+      ALTER TABLE puzzles ADD COLUMN IF NOT EXISTS motifs text[] NOT NULL DEFAULT '{}';
+      ALTER TABLE puzzles ADD COLUMN IF NOT EXISTS fsrs_state smallint NOT NULL DEFAULT 0;
+      ALTER TABLE puzzles ADD COLUMN IF NOT EXISTS fsrs_stability real NOT NULL DEFAULT 0;
+      ALTER TABLE puzzles ADD COLUMN IF NOT EXISTS fsrs_difficulty real NOT NULL DEFAULT 5;
+      ALTER TABLE puzzles ADD COLUMN IF NOT EXISTS fsrs_elapsed_days integer NOT NULL DEFAULT 0;
+      ALTER TABLE puzzles ADD COLUMN IF NOT EXISTS fsrs_scheduled_days integer NOT NULL DEFAULT 0;
+      ALTER TABLE puzzles ADD COLUMN IF NOT EXISTS fsrs_reps integer NOT NULL DEFAULT 0;
+      ALTER TABLE puzzles ADD COLUMN IF NOT EXISTS fsrs_lapses integer NOT NULL DEFAULT 0;
+      ALTER TABLE puzzles ADD COLUMN IF NOT EXISTS fsrs_learning_steps integer NOT NULL DEFAULT 0;
+
+      CREATE TABLE IF NOT EXISTS repertoires (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id uuid NOT NULL,
+        name text NOT NULL,
+        color text NOT NULL CHECK (color IN ('white','black')),
+        description text NOT NULL DEFAULT '',
+        source text NOT NULL DEFAULT 'custom',
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE IF NOT EXISTS repertoire_nodes (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        repertoire_id uuid NOT NULL REFERENCES repertoires(id) ON DELETE CASCADE,
+        user_id uuid NOT NULL,
+        parent_id uuid REFERENCES repertoire_nodes(id) ON DELETE CASCADE,
+        fen text NOT NULL,
+        parent_fen text NOT NULL,
+        move_uci text NOT NULL,
+        move_san text NOT NULL,
+        ply integer NOT NULL DEFAULT 0,
+        is_user_move boolean NOT NULL DEFAULT false,
+        comment text NOT NULL DEFAULT '',
+        nag text,
+        opening_eco text,
+        opening_name text,
+        times_seen integer NOT NULL DEFAULT 0,
+        times_correct integer NOT NULL DEFAULT 0,
+        srs_due_at timestamptz,
+        last_reviewed_at timestamptz,
+        fsrs_state smallint NOT NULL DEFAULT 0,
+        fsrs_stability real NOT NULL DEFAULT 0,
+        fsrs_difficulty real NOT NULL DEFAULT 5,
+        fsrs_elapsed_days integer NOT NULL DEFAULT 0,
+        fsrs_scheduled_days integer NOT NULL DEFAULT 0,
+        fsrs_reps integer NOT NULL DEFAULT 0,
+        fsrs_lapses integer NOT NULL DEFAULT 0,
+        fsrs_learning_steps integer NOT NULL DEFAULT 0,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE IF NOT EXISTS training_logs (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id uuid NOT NULL,
+        kind text NOT NULL CHECK (kind IN ('puzzle','repertoire')),
+        item_id uuid NOT NULL,
+        rating smallint NOT NULL CHECK (rating BETWEEN 1 AND 4),
+        correct boolean NOT NULL,
+        time_spent_ms integer,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE INDEX IF NOT EXISTS games_user_played_at_idx ON games (user_id, played_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS games_user_id_status_idx ON games (user_id, status);
+      CREATE INDEX IF NOT EXISTS games_user_opening_idx ON games (user_id, opening_eco);
+      CREATE INDEX IF NOT EXISTS puzzles_user_id_srs_due_at_idx ON puzzles (user_id, srs_due_at);
+      CREATE INDEX IF NOT EXISTS puzzles_game_id_idx ON puzzles (game_id);
+      CREATE INDEX IF NOT EXISTS puzzles_user_motifs_idx ON puzzles USING GIN (motifs);
+      CREATE INDEX IF NOT EXISTS import_sync_cooldowns_last_synced_at_idx ON import_sync_cooldowns (last_synced_at DESC);
+      CREATE INDEX IF NOT EXISTS repertoires_user_idx ON repertoires (user_id, updated_at DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS repertoire_nodes_unique_move_idx ON repertoire_nodes (repertoire_id, parent_fen, move_uci);
+      CREATE INDEX IF NOT EXISTS repertoire_nodes_due_idx ON repertoire_nodes (user_id, repertoire_id, is_user_move, srs_due_at);
+      CREATE INDEX IF NOT EXISTS training_logs_user_created_idx ON training_logs (user_id, created_at DESC);
     `);
-    await pool.query(`
-      ALTER TABLE puzzles
-      ADD COLUMN IF NOT EXISTS training_kind text NOT NULL DEFAULT 'strict'
-    `);
-  })();
+  })().catch((err) => {
+    schemaReady = null;
+    throw err;
+  });
 
   return schemaReady;
 }
@@ -105,12 +196,12 @@ function platformPredicate(platform: Platform): string {
   return "TRUE";
 }
 
-function mapGame(row: Record<string, unknown>): Game {
+function mapGame(row: Record<string, unknown>, includeAnnotations = false): Game {
   return {
     id: String(row.id),
     user_id: String(row.user_id),
     lichess_game_id: String(row.lichess_game_id),
-    pgn: String(row.pgn),
+    pgn: row.pgn ? String(row.pgn) : "",
     white_username: String(row.white_username),
     black_username: String(row.black_username),
     white_rating: row.white_rating as number | null,
@@ -119,11 +210,43 @@ function mapGame(row: Record<string, unknown>): Game {
     played_at: new Date(String(row.played_at)).toISOString(),
     time_control: String(row.time_control),
     status: row.status as GameStatus,
+    opening_eco: row.opening_eco ? String(row.opening_eco) : null,
+    opening_name: row.opening_name ? String(row.opening_name) : null,
+    white_accuracy:
+      row.white_accuracy !== null && row.white_accuracy !== undefined
+        ? Number(row.white_accuracy)
+        : null,
+    black_accuracy:
+      row.black_accuracy !== null && row.black_accuracy !== undefined
+        ? Number(row.black_accuracy)
+        : null,
+    analysis_summary: (row.analysis_summary as GameAnalysisSummary | null) ?? null,
+    annotations_json: includeAnnotations
+      ? ((row.annotations_json as StoredMoveAnnotation[] | null) ?? null)
+      : undefined,
     created_at: new Date(String(row.created_at)).toISOString(),
   };
 }
 
-function mapPuzzle(row: Record<string, unknown>): Puzzle {
+function mapPuzzle(row: Record<string, unknown>, withPreviews = true): Puzzle {
+  const fsrsFields = {
+    times_seen: Number(row.times_seen ?? 0),
+    times_correct: Number(row.times_correct ?? 0),
+    srs_due_at: row.srs_due_at ? new Date(String(row.srs_due_at)).toISOString() : null,
+    srs_ease: Number(row.srs_ease ?? 2.5),
+    last_reviewed_at: row.last_reviewed_at
+      ? new Date(String(row.last_reviewed_at)).toISOString()
+      : null,
+    fsrs_state: Number(row.fsrs_state ?? 0),
+    fsrs_stability: Number(row.fsrs_stability ?? 0),
+    fsrs_difficulty: Number(row.fsrs_difficulty ?? 5),
+    fsrs_elapsed_days: Number(row.fsrs_elapsed_days ?? 0),
+    fsrs_scheduled_days: Number(row.fsrs_scheduled_days ?? 0),
+    fsrs_reps: Number(row.fsrs_reps ?? 0),
+    fsrs_lapses: Number(row.fsrs_lapses ?? 0),
+    fsrs_learning_steps: Number(row.fsrs_learning_steps ?? 0),
+  };
+
   return {
     id: String(row.id),
     game_id: String(row.game_id),
@@ -144,12 +267,12 @@ function mapPuzzle(row: Record<string, unknown>): Puzzle {
     move_number: Number(row.move_number),
     player_color: row.player_color as "white" | "black",
     phase: row.phase as Puzzle["phase"],
+    opening_eco: row.opening_eco ? String(row.opening_eco) : null,
+    opening_name: row.opening_name ? String(row.opening_name) : null,
+    motifs: Array.isArray(row.motifs) ? (row.motifs as string[]) : [],
     status: row.status as Puzzle["status"],
-    times_seen: Number(row.times_seen),
-    times_correct: Number(row.times_correct),
-    srs_due_at: row.srs_due_at ? new Date(String(row.srs_due_at)).toISOString() : null,
-    srs_ease: Number(row.srs_ease),
-    last_reviewed_at: row.last_reviewed_at ? new Date(String(row.last_reviewed_at)).toISOString() : null,
+    ...fsrsFields,
+    fsrs_previews: withPreviews ? previewFsrsIntervals(fsrsFields) : undefined,
     game_lichess_id: row.game_lichess_id ? String(row.game_lichess_id) : null,
     game_white_username: row.game_white_username ? String(row.game_white_username) : null,
     game_black_username: row.game_black_username ? String(row.game_black_username) : null,
@@ -172,12 +295,11 @@ export async function upsertGames(rows: Array<Omit<Game, "id" | "created_at">>):
     for (const row of rows) {
       const result = await client.query(
         `INSERT INTO games
-          (user_id, lichess_game_id, pgn, white_username, black_username, white_rating, black_rating, result, played_at, time_control, status)
+          (user_id, lichess_game_id, pgn, white_username, black_username, white_rating, black_rating, result, played_at, time_control, status, opening_eco, opening_name)
          VALUES
-          ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+          ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
          ON CONFLICT (lichess_game_id)
          DO UPDATE SET
-          user_id = EXCLUDED.user_id,
           pgn = EXCLUDED.pgn,
           white_username = EXCLUDED.white_username,
           black_username = EXCLUDED.black_username,
@@ -185,8 +307,10 @@ export async function upsertGames(rows: Array<Omit<Game, "id" | "created_at">>):
           black_rating = EXCLUDED.black_rating,
           result = EXCLUDED.result,
           played_at = EXCLUDED.played_at,
-          time_control = EXCLUDED.time_control
-          -- status intentionally omitted: preserves analyzed/processing/failed state on re-sync
+          time_control = EXCLUDED.time_control,
+          opening_eco = COALESCE(games.opening_eco, EXCLUDED.opening_eco),
+          opening_name = COALESCE(games.opening_name, EXCLUDED.opening_name)
+         WHERE games.user_id = EXCLUDED.user_id
          RETURNING *`,
         [
           row.user_id,
@@ -200,9 +324,13 @@ export async function upsertGames(rows: Array<Omit<Game, "id" | "created_at">>):
           row.played_at,
           row.time_control,
           row.status,
+          row.opening_eco ?? null,
+          row.opening_name ?? null,
         ]
       );
-      out.push(mapGame(result.rows[0] as Record<string, unknown>));
+      if (result.rows[0]) {
+        out.push(mapGame(result.rows[0] as Record<string, unknown>));
+      }
     }
 
     await client.query("COMMIT");
@@ -215,6 +343,160 @@ export async function upsertGames(rows: Array<Omit<Game, "id" | "created_at">>):
   }
 }
 
+export async function saveGameAnalysis(params: {
+  gameId: string;
+  userId?: string;
+  openingEco: string | null;
+  openingName: string | null;
+  whiteAccuracy: number | null;
+  blackAccuracy: number | null;
+  analysisSummary: GameAnalysisSummary | null;
+  annotations: StoredMoveAnnotation[] | null;
+}): Promise<void> {
+  await ensureSchema();
+  const pool = getPool();
+  const whereClause = params.userId ? "WHERE id = $1 AND user_id = $8" : "WHERE id = $1";
+  const values: Array<string | number | null> = [
+    params.gameId,
+    params.openingEco,
+    params.openingName,
+    params.whiteAccuracy,
+    params.blackAccuracy,
+    params.analysisSummary ? JSON.stringify(params.analysisSummary) : null,
+    params.annotations ? JSON.stringify(params.annotations) : null,
+  ];
+  if (params.userId) values.push(params.userId);
+
+  await pool.query(
+    `UPDATE games
+     SET opening_eco = COALESCE($2, opening_eco),
+         opening_name = COALESCE($3, opening_name),
+         white_accuracy = COALESCE($4, white_accuracy),
+         black_accuracy = COALESCE($5, black_accuracy),
+         analysis_summary = COALESCE($6::jsonb, analysis_summary),
+         annotations_json = COALESCE($7::jsonb, annotations_json)
+     ${whereClause}`,
+    values
+  );
+}
+
+export type PreservedPuzzleProgress = Pick<
+  Puzzle,
+  | "times_seen"
+  | "times_correct"
+  | "srs_due_at"
+  | "srs_ease"
+  | "last_reviewed_at"
+  | "fsrs_state"
+  | "fsrs_stability"
+  | "fsrs_difficulty"
+  | "fsrs_elapsed_days"
+  | "fsrs_scheduled_days"
+  | "fsrs_reps"
+  | "fsrs_lapses"
+  | "fsrs_learning_steps"
+>;
+
+export async function snapshotPuzzleProgressForGame(
+  gameId: string,
+  userId: string
+): Promise<Map<string, PreservedPuzzleProgress>> {
+  await ensureSchema();
+  const pool = getPool();
+  const { rows } = await pool.query(
+    `SELECT fen, blunder_move, solution_move,
+            times_seen, times_correct, srs_due_at, srs_ease, last_reviewed_at,
+            fsrs_state, fsrs_stability, fsrs_difficulty, fsrs_elapsed_days,
+            fsrs_scheduled_days, fsrs_reps, fsrs_lapses, fsrs_learning_steps
+     FROM puzzles
+     WHERE game_id = $1 AND user_id = $2 AND (times_seen > 0 OR fsrs_reps > 0)`,
+    [gameId, userId]
+  );
+  const map = new Map<string, PreservedPuzzleProgress>();
+  for (const r of rows) {
+    const key = `${String(r.fen)}|${String(r.blunder_move)}|${String(r.solution_move)}`;
+    map.set(key, {
+      times_seen: Number(r.times_seen ?? 0),
+      times_correct: Number(r.times_correct ?? 0),
+      srs_due_at: r.srs_due_at ? new Date(String(r.srs_due_at)).toISOString() : null,
+      srs_ease: Number(r.srs_ease ?? 2.5),
+      last_reviewed_at: r.last_reviewed_at ? new Date(String(r.last_reviewed_at)).toISOString() : null,
+      fsrs_state: Number(r.fsrs_state ?? 0),
+      fsrs_stability: Number(r.fsrs_stability ?? 0),
+      fsrs_difficulty: Number(r.fsrs_difficulty ?? 5),
+      fsrs_elapsed_days: Number(r.fsrs_elapsed_days ?? 0),
+      fsrs_scheduled_days: Number(r.fsrs_scheduled_days ?? 0),
+      fsrs_reps: Number(r.fsrs_reps ?? 0),
+      fsrs_lapses: Number(r.fsrs_lapses ?? 0),
+      fsrs_learning_steps: Number(r.fsrs_learning_steps ?? 0),
+    });
+  }
+  return map;
+}
+
+export async function deletePuzzlesForGame(gameId: string, userId?: string): Promise<void> {
+  await ensureSchema();
+  const pool = getPool();
+  if (userId) {
+    await pool.query("DELETE FROM puzzles WHERE game_id = $1 AND user_id = $2", [gameId, userId]);
+  } else {
+    await pool.query("DELETE FROM puzzles WHERE game_id = $1", [gameId]);
+  }
+}
+
+function buildGamesFilterClauses(params: {
+  userId: string;
+  platform: Platform;
+  searchQuery?: string;
+  result?: GameResult | "all";
+  status?: GameStatus | "all";
+  color?: "white" | "black" | "all";
+  opening?: string;
+  viewerUsernames?: string[];
+}): { whereSql: string; values: Array<string | number | string[]> } {
+  const where: string[] = ["g.user_id = $1", platformPredicate(params.platform)];
+  const values: Array<string | number | string[]> = [params.userId];
+
+  const normalizedSearch = params.searchQuery?.trim().toLowerCase() ?? "";
+  if (normalizedSearch) {
+    values.push(`%${normalizedSearch}%`);
+    const idx = values.length;
+    where.push(
+      `(lower(g.white_username) LIKE $${idx} OR lower(g.black_username) LIKE $${idx} OR lower(coalesce(g.opening_name,'')) LIKE $${idx} OR lower(coalesce(g.opening_eco,'')) LIKE $${idx})`
+    );
+  }
+
+  if (params.result && params.result !== "all") {
+    values.push(params.result);
+    where.push(`g.result = $${values.length}`);
+  }
+
+  if (params.status && params.status !== "all") {
+    values.push(params.status);
+    where.push(`g.status = $${values.length}`);
+  }
+
+  if (params.opening && params.opening !== "all") {
+    values.push(params.opening);
+    const idx = values.length;
+    where.push(
+      `(g.opening_eco = $${idx} OR trim(split_part(split_part(coalesce(g.opening_name,''), ':', 1), ',', 1)) = $${idx})`
+    );
+  }
+
+  if (params.color && params.color !== "all" && params.viewerUsernames && params.viewerUsernames.length > 0) {
+    values.push(params.viewerUsernames.map((n) => n.toLowerCase()));
+    const idx = values.length;
+    if (params.color === "white") {
+      where.push(`lower(g.white_username) = ANY($${idx}::text[])`);
+    } else {
+      where.push(`lower(g.black_username) = ANY($${idx}::text[])`);
+    }
+  }
+
+  return { whereSql: where.join(" AND "), values };
+}
+
 export async function countGamesByUser(userId: string): Promise<number> {
   await ensureSchema();
   const pool = getPool();
@@ -225,49 +507,52 @@ export async function countGamesByUser(userId: string): Promise<number> {
 export async function countGamesByUserForPlatform(
   userId: string,
   platform: Platform,
-  searchQuery?: string
+  searchQuery?: string,
+  filters?: {
+    result?: GameResult | "all";
+    status?: GameStatus | "all";
+    color?: "white" | "black" | "all";
+    opening?: string;
+    viewerUsernames?: string[];
+  }
 ): Promise<number> {
   await ensureSchema();
   const pool = getPool();
-  const where: string[] = ["g.user_id = $1", platformPredicate(platform)];
-  const values: Array<string | number> = [userId];
-  buildPlayerSearchClause(searchQuery, where, values);
+  const { whereSql, values } = buildGamesFilterClauses({
+    userId,
+    platform,
+    searchQuery,
+    ...filters,
+  });
   const { rows } = await pool.query(
-    `SELECT count(*)::int AS count
-     FROM games g
-     WHERE ${where.join(" AND ")}`,
+    `SELECT count(*)::int AS count FROM games g WHERE ${whereSql}`,
     values
   );
   return Number(rows[0]?.count ?? 0);
 }
 
-function buildPlayerSearchClause(
-  searchQuery: string | undefined,
-  where: string[],
-  values: Array<string | number>
-): void {
-  const normalized = searchQuery?.trim().toLowerCase() ?? "";
-  if (!normalized) return;
-  values.push(`%${normalized}%`);
-  const idx = values.length;
-  where.push(`(lower(g.white_username) LIKE $${idx} OR lower(g.black_username) LIKE $${idx})`);
-}
-
 export async function countGamesByStatusForPlatform(
   userId: string,
   platform: Platform,
-  searchQuery?: string
+  searchQuery?: string,
+  filters?: {
+    result?: GameResult | "all";
+    status?: GameStatus | "all";
+    color?: "white" | "black" | "all";
+    opening?: string;
+    viewerUsernames?: string[];
+  }
 ): Promise<{ pending: number; processing: number; analyzed: number; failed: number }> {
   await ensureSchema();
   const pool = getPool();
-  const where: string[] = ["g.user_id = $1", platformPredicate(platform)];
-  const values: Array<string | number> = [userId];
-  buildPlayerSearchClause(searchQuery, where, values);
+  const { whereSql, values } = buildGamesFilterClauses({
+    userId,
+    platform,
+    searchQuery,
+    ...filters,
+  });
   const { rows } = await pool.query(
-    `SELECT status, count(*)::int AS count
-     FROM games g
-     WHERE ${where.join(" AND ")}
-     GROUP BY status`,
+    `SELECT status, count(*)::int AS count FROM games g WHERE ${whereSql} GROUP BY status`,
     values
   );
   const out = { pending: 0, processing: 0, analyzed: 0, failed: 0 };
@@ -276,6 +561,55 @@ export async function countGamesByStatusForPlatform(
     if (s in out) out[s] = Number(row.count ?? 0);
   }
   return out;
+}
+
+export async function listDistinctPuzzleOpeningsForUser(
+  userId: string
+): Promise<Array<{ eco: string; name: string; count: number }>> {
+  await ensureSchema();
+  const pool = getPool();
+  const { rows } = await pool.query(
+    `SELECT min(coalesce(p.opening_eco, g.opening_eco)) AS eco,
+            trim(split_part(split_part(coalesce(p.opening_name, g.opening_name), ':', 1), ',', 1)) AS name,
+            count(*)::int AS count
+     FROM puzzles p
+     JOIN games g ON g.id = p.game_id
+     WHERE p.user_id = $1
+       AND coalesce(p.opening_name, g.opening_name) IS NOT NULL
+       AND length(trim(coalesce(p.opening_name, g.opening_name))) > 0
+     GROUP BY trim(split_part(split_part(coalesce(p.opening_name, g.opening_name), ':', 1), ',', 1))
+     ORDER BY count DESC
+     LIMIT 60`,
+    [userId]
+  );
+  return rows.map((r) => ({
+    eco: r.eco ? String(r.eco) : "",
+    name: String(r.name),
+    count: Number(r.count ?? 0),
+  }));
+}
+
+export async function listDistinctOpeningsForUser(
+  userId: string
+): Promise<Array<{ eco: string; name: string; count: number }>> {
+  await ensureSchema();
+  const pool = getPool();
+  const { rows } = await pool.query(
+    `SELECT min(opening_eco) AS eco,
+            trim(split_part(split_part(opening_name, ':', 1), ',', 1)) AS name,
+            count(*)::int AS count
+     FROM games
+     WHERE user_id = $1 AND opening_eco IS NOT NULL AND opening_name IS NOT NULL
+     GROUP BY trim(split_part(split_part(opening_name, ':', 1), ',', 1))
+     ORDER BY count DESC
+     LIMIT 60`,
+    [userId]
+  );
+  return rows.map((r) => ({
+    eco: String(r.eco),
+    name: String(r.name),
+    count: Number(r.count ?? 0),
+  }));
 }
 
 export async function countPuzzlesByUser(userId: string): Promise<number> {
@@ -323,12 +657,26 @@ export async function listGamesPage(params: {
   cursorPlayedAt: string | null;
   limit: number;
   searchQuery?: string;
+  result?: GameResult | "all";
+  status?: GameStatus | "all";
+  color?: "white" | "black" | "all";
+  opening?: string;
+  viewerUsernames?: string[];
 }): Promise<Game[]> {
   await ensureSchema();
   const pool = getPool();
-  const where: string[] = ["g.user_id = $1", platformPredicate(params.platform)];
-  const values: Array<string | number> = [params.userId];
-  buildPlayerSearchClause(params.searchQuery, where, values);
+  const { whereSql, values } = buildGamesFilterClauses({
+    userId: params.userId,
+    platform: params.platform,
+    searchQuery: params.searchQuery,
+    result: params.result,
+    status: params.status,
+    color: params.color,
+    opening: params.opening,
+    viewerUsernames: params.viewerUsernames,
+  });
+
+  const whereParts = [whereSql];
   if (params.cursorPlayedAt) {
     const [cursorPlayedAt, cursorId] = params.cursorPlayedAt.split("|");
     if (cursorPlayedAt && cursorId) {
@@ -336,20 +684,24 @@ export async function listGamesPage(params: {
       const playedAtIdx = values.length;
       values.push(cursorId);
       const idIdx = values.length;
-      where.push(
+      whereParts.push(
         `(g.played_at < $${playedAtIdx} OR (g.played_at = $${playedAtIdx} AND g.id < $${idIdx}::uuid))`
       );
     } else {
       values.push(params.cursorPlayedAt);
-      where.push(`g.played_at < $${values.length}`);
+      whereParts.push(`g.played_at < $${values.length}`);
     }
   }
   values.push(params.limit);
 
   const query = `
-    SELECT *
+    SELECT g.id, g.user_id, g.lichess_game_id, '' AS pgn,
+           g.white_username, g.black_username, g.white_rating, g.black_rating,
+           g.result, g.played_at, g.time_control, g.status,
+           g.opening_eco, g.opening_name, g.white_accuracy, g.black_accuracy,
+           g.analysis_summary, g.created_at
     FROM games g
-    WHERE ${where.join(" AND ")}
+    WHERE ${whereParts.join(" AND ")}
     ORDER BY g.played_at DESC, g.id DESC
     LIMIT $${values.length}
   `;
@@ -364,7 +716,14 @@ export async function listAnalyzableGames(params: {
   username: string;
   gameIds: string[];
   order?: "newest" | "oldest";
-}): Promise<Array<Pick<Game, "id" | "user_id" | "pgn" | "white_username" | "black_username" | "status" | "played_at" | "lichess_game_id">>> {
+}): Promise<
+  Array<
+    Pick<
+      Game,
+      "id" | "user_id" | "pgn" | "white_username" | "black_username" | "status" | "played_at" | "lichess_game_id"
+    >
+  >
+> {
   await ensureSchema();
   const pool = getPool();
   const values: Array<string | number | string[]> = [params.userId];
@@ -423,7 +782,7 @@ export async function getGameByIdForUser(gameId: string, userId: string): Promis
   const pool = getPool();
   const { rows } = await pool.query("SELECT * FROM games WHERE id = $1 AND user_id = $2 LIMIT 1", [gameId, userId]);
   if (rows.length === 0) return null;
-  return mapGame(rows[0] as Record<string, unknown>);
+  return mapGame(rows[0] as Record<string, unknown>, true);
 }
 
 export async function insertPuzzle(row: Omit<Puzzle, "id" | "created_at">): Promise<Puzzle> {
@@ -432,10 +791,13 @@ export async function insertPuzzle(row: Omit<Puzzle, "id" | "created_at">): Prom
   const { rows } = await pool.query(
     `INSERT INTO puzzles
       (game_id, user_id, fen, blunder_move, solution_move, solution_san, eval_before, eval_after, eval_best, eval_second_best,
-       eval_drop, move_number, player_color, phase, training_kind, status, times_seen, times_correct, srs_due_at, srs_ease, last_reviewed_at,
-       solution_line_uci, solution_line_san, is_brilliant)
+       eval_drop, move_number, player_color, phase, training_kind, opening_eco, opening_name, motifs,
+       status, times_seen, times_correct, srs_due_at, srs_ease, last_reviewed_at,
+       solution_line_uci, solution_line_san, is_brilliant,
+       fsrs_state, fsrs_stability, fsrs_difficulty, fsrs_elapsed_days, fsrs_scheduled_days,
+       fsrs_reps, fsrs_lapses, fsrs_learning_steps)
      VALUES
-      ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
+      ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35)
      RETURNING *`,
     [
       row.game_id,
@@ -453,6 +815,9 @@ export async function insertPuzzle(row: Omit<Puzzle, "id" | "created_at">): Prom
       row.player_color,
       row.phase,
       row.training_kind,
+      row.opening_eco ?? null,
+      row.opening_name ?? null,
+      row.motifs ?? [],
       row.status,
       row.times_seen,
       row.times_correct,
@@ -462,10 +827,70 @@ export async function insertPuzzle(row: Omit<Puzzle, "id" | "created_at">): Prom
       row.solution_line_uci,
       row.solution_line_san,
       row.is_brilliant,
+      row.fsrs_state ?? 0,
+      row.fsrs_stability ?? 0,
+      row.fsrs_difficulty ?? 5,
+      row.fsrs_elapsed_days ?? 0,
+      row.fsrs_scheduled_days ?? 0,
+      row.fsrs_reps ?? 0,
+      row.fsrs_lapses ?? 0,
+      row.fsrs_learning_steps ?? 0,
     ]
   );
 
   return mapPuzzle(rows[0] as Record<string, unknown>);
+}
+
+export async function createCustomPuzzleFromGame(params: {
+  userId: string;
+  gameId: string;
+  fen: string;
+  blunderMove: string;
+  solutionMove: string;
+  solutionSan: string;
+  solutionLineUci: string[];
+  solutionLineSan: string[];
+  evalBefore: number;
+  evalAfter: number;
+  evalBest: number;
+  evalSecondBest: number | null;
+  evalDrop: number;
+  moveNumber: number;
+  playerColor: "white" | "black";
+  phase: PuzzlePhase;
+  openingEco: string | null;
+  openingName: string | null;
+  motifs: string[];
+}): Promise<Puzzle> {
+  return insertPuzzle({
+    game_id: params.gameId,
+    user_id: params.userId,
+    fen: params.fen,
+    blunder_move: params.blunderMove,
+    solution_move: params.solutionMove,
+    solution_san: params.solutionSan,
+    solution_line_uci: params.solutionLineUci,
+    solution_line_san: params.solutionLineSan,
+    is_brilliant: false,
+    training_kind: "strict",
+    eval_before: params.evalBefore,
+    eval_after: params.evalAfter,
+    eval_best: params.evalBest,
+    eval_second_best: params.evalSecondBest,
+    eval_drop: params.evalDrop,
+    move_number: params.moveNumber,
+    player_color: params.playerColor,
+    phase: params.phase,
+    opening_eco: params.openingEco,
+    opening_name: params.openingName,
+    motifs: params.motifs,
+    status: "validated",
+    times_seen: 0,
+    times_correct: 0,
+    srs_due_at: null,
+    srs_ease: 2.5,
+    last_reviewed_at: null,
+  });
 }
 
 export async function resetPuzzleSrsForUser(userId: string): Promise<number> {
@@ -477,27 +902,47 @@ export async function resetPuzzleSrsForUser(userId: string): Promise<number> {
          srs_ease = 2.5,
          times_seen = 0,
          times_correct = 0,
-         last_reviewed_at = NULL
+         last_reviewed_at = NULL,
+         fsrs_state = 0,
+         fsrs_stability = 0,
+         fsrs_difficulty = 5,
+         fsrs_elapsed_days = 0,
+         fsrs_scheduled_days = 0,
+         fsrs_reps = 0,
+         fsrs_lapses = 0,
+         fsrs_learning_steps = 0
      WHERE user_id = $1`,
     [userId]
   );
   return rowCount ?? 0;
 }
 
+export interface PuzzleFilterOptions {
+  phase?: PuzzlePhase | "all";
+  color?: "white" | "black" | "all";
+  motif?: string;
+  trainingKind?: PuzzleTrainingKind | "all";
+  opening?: string;
+  minDrop?: number;
+}
+
 export async function listDuePuzzlesForUser(
   userId: string,
   limit: number,
   nowIso: string,
-  mode: PuzzleTrainingMode = "mixed"
+  mode: PuzzleTrainingMode = "mixed",
+  filters?: PuzzleFilterOptions
 ): Promise<Puzzle[]> {
   await ensureSchema();
   const pool = getPool();
   const nextRotationIso = new Date(Date.now() + 60 * 24 * 60 * 60 * 1000).toISOString();
   const weakAccuracyThreshold = 0.8;
-  const weakEaseThreshold = 2.35;
+  const weakDifficultyThreshold = 7.0;
   const accuracyExpr = "coalesce((p.times_correct::float / nullif(p.times_seen, 0)), 0)";
   const baseSelect = `SELECT
        p.*,
+       coalesce(p.opening_eco, g.opening_eco) AS opening_eco,
+       coalesce(p.opening_name, g.opening_name) AS opening_name,
        g.lichess_game_id AS game_lichess_id,
        g.white_username AS game_white_username,
        g.black_username AS game_black_username,
@@ -506,52 +951,102 @@ export async function listDuePuzzlesForUser(
        g.result AS game_result
      FROM puzzles p
      JOIN games g ON g.id = p.game_id`;
+
+  const extraConditions: string[] = [];
+  const params: Array<string | number> = [userId];
+
+  if (filters?.phase && filters.phase !== "all") {
+    params.push(filters.phase);
+    extraConditions.push(`p.phase = $${params.length}`);
+  }
+  if (filters?.color && filters.color !== "all") {
+    params.push(filters.color);
+    extraConditions.push(`p.player_color = $${params.length}`);
+  }
+  if (filters?.trainingKind && filters.trainingKind !== "all") {
+    params.push(filters.trainingKind);
+    extraConditions.push(`p.training_kind = $${params.length}`);
+  }
+  if (filters?.motif && filters.motif !== "all") {
+    params.push(filters.motif);
+    extraConditions.push(`$${params.length} = ANY(p.motifs)`);
+  }
+  if (filters?.opening && filters.opening !== "all") {
+    params.push(filters.opening);
+    extraConditions.push(
+      `(coalesce(p.opening_eco, g.opening_eco) = $${params.length} OR trim(split_part(split_part(coalesce(p.opening_name, g.opening_name, ''), ':', 1), ',', 1)) = $${params.length})`
+    );
+  }
+  if (filters?.minDrop && filters.minDrop > 0) {
+    params.push(filters.minDrop);
+    extraConditions.push(`p.eval_drop >= $${params.length}`);
+  }
+
+  const extraSql = extraConditions.length > 0 ? ` AND ${extraConditions.join(" AND ")}` : "";
   let query = "";
-  let params: Array<string | number> = [];
 
   switch (mode) {
-    case "review":
+    case "review": {
+      params.push(nowIso, limit);
+      const nowIdx = params.length - 1;
+      const limitIdx = params.length;
       query = `${baseSelect}
         WHERE p.user_id = $1
           AND p.times_seen > 0
           AND p.srs_due_at IS NOT NULL
-          AND p.srs_due_at <= $2
+          AND p.srs_due_at <= $${nowIdx}
+          ${extraSql}
         ORDER BY p.srs_due_at ASC, p.eval_drop DESC, p.last_reviewed_at ASC NULLS FIRST
-        LIMIT $3`;
-      params = [userId, nowIso, limit];
+        LIMIT $${limitIdx}`;
       break;
-    case "new":
+    }
+    case "new": {
+      params.push(limit);
       query = `${baseSelect}
         WHERE p.user_id = $1
           AND p.times_seen = 0
+          ${extraSql}
         ORDER BY p.created_at DESC, p.eval_drop DESC
-        LIMIT $2`;
-      params = [userId, limit];
+        LIMIT $${params.length}`;
       break;
-    case "weak":
+    }
+    case "weak": {
+      params.push(nextRotationIso, weakAccuracyThreshold, weakDifficultyThreshold, limit);
+      const rotIdx = params.length - 3;
+      const accIdx = params.length - 2;
+      const diffIdx = params.length - 1;
+      const wLimitIdx = params.length;
       query = `${baseSelect}
         WHERE p.user_id = $1
           AND p.times_seen > 0
-          AND (p.srs_due_at IS NULL OR p.srs_due_at < $2::timestamptz)
-          AND (${accuracyExpr} < $3 OR p.srs_ease < $4)
-        ORDER BY ${accuracyExpr} ASC, p.srs_ease ASC, p.last_reviewed_at DESC NULLS LAST, p.eval_drop DESC
-        LIMIT $5`;
-      params = [userId, nextRotationIso, weakAccuracyThreshold, weakEaseThreshold, limit];
+          AND (p.srs_due_at IS NULL OR p.srs_due_at < $${rotIdx}::timestamptz)
+          AND (${accuracyExpr} < $${accIdx} OR p.fsrs_difficulty >= $${diffIdx} OR p.fsrs_lapses > 0)
+          ${extraSql}
+        ORDER BY ${accuracyExpr} ASC, p.fsrs_lapses DESC, p.fsrs_difficulty DESC, p.last_reviewed_at DESC NULLS LAST, p.eval_drop DESC
+        LIMIT $${wLimitIdx}`;
       break;
+    }
     case "mixed":
-    default:
+    default: {
+      params.push(nowIso, nextRotationIso, weakAccuracyThreshold, weakDifficultyThreshold, limit);
+      const mNowIdx = params.length - 4;
+      const mRotIdx = params.length - 3;
+      const mAccIdx = params.length - 2;
+      const mDiffIdx = params.length - 1;
+      const mLimitIdx = params.length;
       query = `${baseSelect}
         WHERE p.user_id = $1
-          AND (p.times_seen = 0 OR p.srs_due_at IS NULL OR p.srs_due_at < $3::timestamptz)
+          AND (p.times_seen = 0 OR p.srs_due_at IS NULL OR p.srs_due_at < $${mRotIdx}::timestamptz)
+          ${extraSql}
         ORDER BY
           CASE
-            WHEN p.times_seen > 0 AND p.srs_due_at IS NOT NULL AND p.srs_due_at <= $2 THEN 0
-            WHEN p.times_seen > 0 AND (${accuracyExpr} < $4 OR p.srs_ease < $5) THEN 1
+            WHEN p.times_seen > 0 AND p.srs_due_at IS NOT NULL AND p.srs_due_at <= $${mNowIdx} THEN 0
+            WHEN p.times_seen > 0 AND (${accuracyExpr} < $${mAccIdx} OR p.fsrs_lapses > 0 OR p.fsrs_difficulty >= $${mDiffIdx}) THEN 1
             WHEN p.times_seen = 0 THEN 2
             ELSE 3
           END ASC,
           CASE
-            WHEN p.times_seen > 0 AND p.srs_due_at IS NOT NULL AND p.srs_due_at <= $2 THEN p.srs_due_at
+            WHEN p.times_seen > 0 AND p.srs_due_at IS NOT NULL AND p.srs_due_at <= $${mNowIdx} THEN p.srs_due_at
             ELSE NULL
           END ASC NULLS LAST,
           CASE
@@ -564,13 +1059,13 @@ export async function listDuePuzzlesForUser(
           END DESC NULLS LAST,
           p.eval_drop DESC,
           p.created_at DESC
-        LIMIT $6`;
-      params = [userId, nowIso, nextRotationIso, weakAccuracyThreshold, weakEaseThreshold, limit];
+        LIMIT $${mLimitIdx}`;
       break;
+    }
   }
 
   const { rows } = await pool.query(query, params);
-  return rows.map((row) => mapPuzzle(row as Record<string, unknown>));
+  return rows.map((row) => mapPuzzle(row as Record<string, unknown>, true));
 }
 
 export async function getPuzzleProgressStatsForUser(
@@ -586,9 +1081,9 @@ export async function getPuzzleProgressStatsForUser(
        count(*) FILTER (WHERE times_seen = 0)::int AS unseen,
        count(*) FILTER (
          WHERE times_seen > 0
-           AND (srs_due_at IS NULL OR srs_due_at < ($2::timestamptz + interval '60 days'))
+           AND (srs_due_at IS NULL OR (fsrs_scheduled_days < 30 AND srs_due_at < ($2::timestamptz + interval '30 days')))
        )::int AS learning,
-       count(*) FILTER (WHERE srs_due_at >= ($2::timestamptz + interval '60 days'))::int AS mastered,
+       count(*) FILTER (WHERE fsrs_scheduled_days >= 30 OR srs_due_at >= ($2::timestamptz + interval '30 days'))::int AS mastered,
        count(*) FILTER (WHERE times_seen > 0)::int AS reviewed,
        coalesce(sum(times_seen), 0)::int AS total_attempts,
        coalesce(sum(times_correct), 0)::int AS total_correct
@@ -613,82 +1108,92 @@ export async function getPuzzleProgressStatsForUser(
   };
 }
 
-// Interval at which a puzzle is considered "mastered" and stops appearing.
-const RETIRE_INTERVAL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
-
 export async function applyPuzzleSrsRating(
   userId: string,
   puzzleId: string,
-  choice: SrsChoice,
-  options?: { revealed?: boolean; mistakes?: number }
+  choice: FsrsRatingChoice,
+  options?: { revealed?: boolean; mistakes?: number; timeSpentMs?: number }
 ): Promise<boolean> {
   await ensureSchema();
   const pool = getPool();
-  const revealed = options?.revealed === true;
-  const mistakes = Math.max(0, Math.floor(options?.mistakes ?? 0));
-
-  // Fetch current puzzle state to compute SM-2 style next interval.
-  const { rows: puzzleRows } = await pool.query(
-    `SELECT srs_ease, srs_due_at, last_reviewed_at FROM puzzles WHERE id = $1 AND user_id = $2`,
+  const { rows } = await pool.query(
+    `SELECT times_seen, times_correct, srs_due_at, srs_ease, last_reviewed_at,
+            fsrs_state, fsrs_stability, fsrs_difficulty, fsrs_elapsed_days,
+            fsrs_scheduled_days, fsrs_reps, fsrs_lapses, fsrs_learning_steps
+     FROM puzzles WHERE id = $1 AND user_id = $2`,
     [puzzleId, userId]
   );
-  if (!puzzleRows.length) return false;
+  if (!rows.length) return false;
 
-  const p = puzzleRows[0] as Record<string, unknown>;
-  const ease = Math.max(1.3, Math.min(3.0, Number(p.srs_ease ?? 2.5)));
+  const p = rows[0] as Record<string, unknown>;
+  const next = computeNextFsrsState(
+    {
+      times_seen: Number(p.times_seen ?? 0),
+      times_correct: Number(p.times_correct ?? 0),
+      srs_due_at: p.srs_due_at ? String(p.srs_due_at) : null,
+      srs_ease: Number(p.srs_ease ?? 2.5),
+      last_reviewed_at: p.last_reviewed_at ? String(p.last_reviewed_at) : null,
+      fsrs_state: Number(p.fsrs_state ?? 0),
+      fsrs_stability: Number(p.fsrs_stability ?? 0),
+      fsrs_difficulty: Number(p.fsrs_difficulty ?? 5),
+      fsrs_elapsed_days: Number(p.fsrs_elapsed_days ?? 0),
+      fsrs_scheduled_days: Number(p.fsrs_scheduled_days ?? 0),
+      fsrs_reps: Number(p.fsrs_reps ?? 0),
+      fsrs_lapses: Number(p.fsrs_lapses ?? 0),
+      fsrs_learning_steps: Number(p.fsrs_learning_steps ?? 0),
+    },
+    choice,
+    { revealed: options?.revealed, mistakes: options?.mistakes }
+  );
 
-  // Current interval: time between last review and when it was scheduled next.
-  // Falls back to 0 for unseen puzzles so minimums below kick in.
-  let currentIntervalMs = 0;
-  if (p.srs_due_at && p.last_reviewed_at) {
-    currentIntervalMs = Math.max(0,
-      new Date(String(p.srs_due_at)).getTime() - new Date(String(p.last_reviewed_at)).getTime()
-    );
-  }
-
-  let nextIntervalMs: number;
-  let nextEase = ease;
-
-  switch (choice) {
-    case "hard":
-      nextIntervalMs = Math.max(10 * 60 * 1000, currentIntervalMs * 0.6);
-      nextEase = Math.max(1.3, ease - 0.15);
-      break;
-    case "good":
-      nextIntervalMs = Math.max(24 * 60 * 60 * 1000, currentIntervalMs * ease);
-      break;
-    case "easy":
-      nextIntervalMs = Math.max(4 * 24 * 60 * 60 * 1000, currentIntervalMs * ease * 1.3);
-      nextEase = Math.min(3.0, ease + 0.1);
-      break;
-  }
-
-  if (revealed) {
-    nextIntervalMs = Math.min(nextIntervalMs, 12 * 60 * 60 * 1000);
-    nextEase = Math.max(1.3, nextEase - 0.25);
-  } else if (mistakes > 0) {
-    nextIntervalMs = Math.max(30 * 60 * 1000, nextIntervalMs * 0.6);
-    nextEase = Math.max(1.3, nextEase - Math.min(0.18, mistakes * 0.05));
-  }
-
-  // Graduation: if the next interval would exceed 90 days the puzzle is mastered.
-  // Set srs_due_at exactly 90 days from now — it will resurface rarely as a refresher,
-  // but since listDuePuzzlesForUser orders by srs_due_at ASC, it will never crowd out active puzzles.
-  const dueAt = new Date(Date.now() + Math.min(nextIntervalMs, RETIRE_INTERVAL_MS)).toISOString();
-
-  const earnedCorrect = !revealed && mistakes === 0 ? 1 : 0;
   const { rowCount } = await pool.query(
     `UPDATE puzzles
      SET times_seen = times_seen + 1,
          times_correct = times_correct + $1,
          srs_ease = $2,
          srs_due_at = $3,
-         last_reviewed_at = now()
-     WHERE id = $4 AND user_id = $5`,
-    [earnedCorrect, nextEase.toFixed(4), dueAt, puzzleId, userId]
+         last_reviewed_at = now(),
+         fsrs_state = $4,
+         fsrs_stability = $5,
+         fsrs_difficulty = $6,
+         fsrs_elapsed_days = $7,
+         fsrs_scheduled_days = $8,
+         fsrs_reps = $9,
+         fsrs_lapses = $10,
+         fsrs_learning_steps = $11
+     WHERE id = $12 AND user_id = $13`,
+    [
+      next.earnedCorrect,
+      next.srs_ease,
+      next.srs_due_at,
+      next.fields.fsrs_state,
+      next.fields.fsrs_stability,
+      next.fields.fsrs_difficulty,
+      next.fields.fsrs_elapsed_days,
+      next.fields.fsrs_scheduled_days,
+      next.fields.fsrs_reps,
+      next.fields.fsrs_lapses,
+      next.fields.fsrs_learning_steps,
+      puzzleId,
+      userId,
+    ]
   );
 
-  return (rowCount ?? 0) > 0;
+  if ((rowCount ?? 0) > 0) {
+    await pool.query(
+      `INSERT INTO training_logs (user_id, kind, item_id, rating, correct, time_spent_ms)
+       VALUES ($1, 'puzzle', $2, $3, $4, $5)`,
+      [
+        userId,
+        puzzleId,
+        choiceToNumericRating(choice),
+        next.earnedCorrect > 0,
+        options?.timeSpentMs ?? null,
+      ]
+    );
+    return true;
+  }
+  return false;
 }
 
 export async function getImportCooldownRemainingMs(
@@ -710,8 +1215,7 @@ export async function getImportCooldownRemainingMs(
 
   const last = rows[0]?.last_synced_at ? new Date(String(rows[0].last_synced_at)).getTime() : 0;
   if (!last) return 0;
-  const remaining = cooldownMs - (Date.now() - last);
-  return Math.max(0, remaining);
+  return Math.max(0, cooldownMs - (Date.now() - last));
 }
 
 export async function markImportSyncedNow(

@@ -44,10 +44,6 @@ export function saveLinkedAccounts(accounts: LinkedAccounts): void {
   window.localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
 }
 
-/**
- * Persist linked accounts to public.users so they sync across devices.
- * Falls back silently if auth is unavailable.
- */
 export async function syncLinkedAccountsToSupabase(
   accounts: LinkedAccounts
 ): Promise<void> {
@@ -57,21 +53,26 @@ export async function syncLinkedAccountsToSupabase(
     const supabase = createBrowserClient();
     const { data: { user } } = await supabase.auth.getUser();
     if (!user) return;
-    await (supabase.from("users") as any).upsert({
-      id: user.id,
-      lichess_username: normalizeUsername(accounts.lichess) || null,
-      chess_com_username: normalizeUsername(accounts.chessCom) || null,
-      last_synced_at: new Date().toISOString(),
-    }, { onConflict: "id" });
+    const usersTable = supabase.from("users") as unknown as {
+      upsert: (
+        values: Record<string, unknown>,
+        options?: { onConflict?: string }
+      ) => Promise<unknown>;
+    };
+    await usersTable.upsert(
+      {
+        id: user.id,
+        lichess_username: normalizeUsername(accounts.lichess) || null,
+        chess_com_username: normalizeUsername(accounts.chessCom) || null,
+        last_synced_at: new Date().toISOString(),
+      },
+      { onConflict: "id" }
+    );
   } catch (err) {
     console.warn("[linkedAccounts] Failed to sync to Supabase:", err);
   }
 }
 
-/**
- * Restore linked accounts from public.users into localStorage.
- * Call this after login if localStorage is empty.
- */
 export async function restoreLinkedAccountsFromSupabase(): Promise<LinkedAccounts | null> {
   if (typeof window === "undefined") return null;
   try {
@@ -80,12 +81,15 @@ export async function restoreLinkedAccountsFromSupabase(): Promise<LinkedAccount
     const { data: { user } } = await supabase.auth.getUser();
     if (!user) return null;
 
-    const { data } = await (supabase
+    const query = supabase
       .from("users")
       .select("lichess_username, chess_com_username")
       .eq("id", user.id)
-      .single() as any);
+      .single() as unknown as Promise<{
+      data: { lichess_username?: string | null; chess_com_username?: string | null } | null;
+    }>;
 
+    const { data } = await query;
     if (!data) return null;
 
     const accounts: LinkedAccounts = {

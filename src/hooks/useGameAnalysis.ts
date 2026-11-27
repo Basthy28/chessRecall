@@ -1,31 +1,54 @@
 "use client";
 
-/**
- * useGameAnalysis — background full-game WASM analysis.
- *
- * Runs a separate Stockfish worker that evaluates every position in the game
- * sequentially at a WintrChess-like depth. Produces:
- *   - stable per-position snapshots (score + top 2 engine choices)
- *   - per-move classifications aligned with the shared review reporter
- *   - per-player accuracies using the WintrChess/Lichess formula
- */
-
 import { useEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-
 import type { MoveClassification } from "@/lib/analysis";
+import { getClientAuthHeaders } from "@/lib/supabase";
+import { detectOpeningFromPositions } from "@/lib/ecoBook";
 import {
   classifyReviewedMove,
   getMoveAccuracyFromScores,
   type PositionEvaluationSnapshot,
 } from "@/lib/reviewReporter";
+import { hydrateSnapshotsFromAnnotations } from "@/lib/reviewHydration";
+import type { GameAnalysisSummary, GameClassificationCounts, StoredMoveAnnotation } from "@/types";
 
-const BG_ENGINE_BASE_URL = "https://r2.chessrecall.qzz.io/stockfish";
-const BG_ENGINE_URL = `${BG_ENGINE_BASE_URL}/stockfish-18-single.js`;
-const BG_REMOTE_WASM_URL = "https://r2.chessrecall.qzz.io/stockfish/stockfish-18-single.wasm";
-const BG_DEPTH = Math.max(10, Number(process.env.NEXT_PUBLIC_ANALYSIS_DEPTH ?? 16));
+const PRIMARY_ENGINE_URL = "https://r2.chessrecall.qzz.io/stockfish/stockfish-18-single.js";
+const PRIMARY_WASM_URL = "https://r2.chessrecall.qzz.io/stockfish/stockfish-18-single.wasm";
+const FALLBACK_ENGINE_URL = "/stockfish/stockfish-18-lite-single.js";
+const FALLBACK_WASM_URL = "/stockfish/stockfish-18-lite-single.wasm";
+const BG_DEPTH = Math.max(10, Number(process.env.NEXT_PUBLIC_ANALYSIS_DEPTH ?? 14));
 const BG_MULTI_PV = 2;
-const BG_TIMEOUT_MS = 16_000;
+const BG_TIMEOUT_MS = 14_000;
+
+export interface MoveAnalysis {
+  ply: number;
+  san: string;
+  turn: "w" | "b";
+  classification: MoveClassification;
+  accuracy: number;
+}
+
+export interface GameStats {
+  whiteAccuracy: number;
+  blackAccuracy: number;
+  breakdown: Array<{
+    classification: MoveClassification;
+    white: number;
+    black: number;
+  }>;
+  estimatedWhiteElo: number | null;
+  estimatedBlackElo: number | null;
+}
+
+export interface GameAnalysisResult {
+  isAnalyzing: boolean;
+  progress: number;
+  moves: MoveAnalysis[];
+  stats: GameStats | null;
+  positionEvals: (number | null)[];
+  snapshots: PositionEvaluationSnapshot[];
+}
 
 type CachedGameAnalysis = {
   moves: MoveAnalysis[];
@@ -38,29 +61,32 @@ type SharedBackgroundWorker = { worker: Worker; blobUrl: string };
 let sharedBackgroundWorker: SharedBackgroundWorker | null = null;
 let sharedBackgroundWorkerPromise: Promise<SharedBackgroundWorker> | null = null;
 
-async function createBackgroundWorker(): Promise<{ worker: Worker; blobUrl: string }> {
-  const response = await fetch(BG_ENGINE_URL, {
+async function fetchBgSource(engineUrl: string, wasmUrl: string): Promise<{ worker: Worker; blobUrl: string }> {
+  const response = await fetch(engineUrl, {
     method: "GET",
     mode: "cors",
     credentials: "omit",
     cache: "default",
   });
-  if (!response.ok) {
-    throw new Error(`Background engine bootstrap fetch failed (${response.status})`);
-  }
-
+  if (!response.ok) throw new Error(`Background engine fetch failed (${response.status})`);
   const source = await response.text();
+  const absWasm = wasmUrl.startsWith("http") ? wasmUrl : `${window.location.origin}${wasmUrl}`;
   const rewrittenSource = source.replace(
     'a=decodeURIComponent(e[0]||location.origin+location.pathname.replace(/\\.js$/i,".wasm"))',
-    `a=${JSON.stringify(BG_REMOTE_WASM_URL)}`,
+    `a=${JSON.stringify(absWasm)}`
   );
-  const blob = new Blob([rewrittenSource], {
-    type: "application/javascript; charset=utf-8",
-  });
+  const blob = new Blob([rewrittenSource], { type: "application/javascript; charset=utf-8" });
   const blobUrl = URL.createObjectURL(blob);
   const worker = new Worker(blobUrl);
-
   return { worker, blobUrl };
+}
+
+async function createBackgroundWorker(): Promise<{ worker: Worker; blobUrl: string }> {
+  try {
+    return await fetchBgSource(PRIMARY_ENGINE_URL, PRIMARY_WASM_URL);
+  } catch {
+    return await fetchBgSource(FALLBACK_ENGINE_URL, FALLBACK_WASM_URL);
+  }
 }
 
 function resetSharedBackgroundWorker() {
@@ -95,7 +121,6 @@ async function ensureSharedBackgroundWorker(): Promise<SharedBackgroundWorker> {
           worker.postMessage("isready");
           return;
         }
-
         if (line === "readyok") {
           worker.onmessage = null;
           resolve();
@@ -104,7 +129,7 @@ async function ensureSharedBackgroundWorker(): Promise<SharedBackgroundWorker> {
 
       worker.onerror = () => {
         resetSharedBackgroundWorker();
-        reject(new Error("Shared background worker failed to initialize"));
+        reject(new Error("Shared background worker failed"));
       };
 
       worker.postMessage("uci");
@@ -118,35 +143,6 @@ async function ensureSharedBackgroundWorker(): Promise<SharedBackgroundWorker> {
   });
 
   return sharedBackgroundWorkerPromise;
-}
-
-export interface MoveAnalysis {
-  ply: number;
-  san: string;
-  turn: "w" | "b";
-  classification: MoveClassification;
-  accuracy: number;
-}
-
-export interface GameStats {
-  whiteAccuracy: number;
-  blackAccuracy: number;
-  breakdown: Array<{
-    classification: MoveClassification;
-    white: number;
-    black: number;
-  }>;
-  estimatedWhiteElo: number | null;
-  estimatedBlackElo: number | null;
-}
-
-export interface GameAnalysisResult {
-  isAnalyzing: boolean;
-  progress: number;
-  moves: MoveAnalysis[];
-  stats: GameStats | null;
-  positionEvals: (number | null)[];
-  snapshots: PositionEvaluationSnapshot[];
 }
 
 const REPORT_CLASSIFICATION_ORDER: MoveClassification[] = [
@@ -164,12 +160,14 @@ const REPORT_CLASSIFICATION_ORDER: MoveClassification[] = [
 function buildGameStats(analyses: MoveAnalysis[]): GameStats {
   const whiteMoves = analyses.filter((move) => move.turn === "w");
   const blackMoves = analyses.filter((move) => move.turn === "b");
-  const whiteAccuracy = whiteMoves.length > 0
-    ? whiteMoves.reduce((sum, move) => sum + move.accuracy, 0) / whiteMoves.length
-    : 0;
-  const blackAccuracy = blackMoves.length > 0
-    ? blackMoves.reduce((sum, move) => sum + move.accuracy, 0) / blackMoves.length
-    : 0;
+  const whiteAccuracy =
+    whiteMoves.length > 0
+      ? whiteMoves.reduce((sum, move) => sum + move.accuracy, 0) / whiteMoves.length
+      : 0;
+  const blackAccuracy =
+    blackMoves.length > 0
+      ? blackMoves.reduce((sum, move) => sum + move.accuracy, 0) / blackMoves.length
+      : 0;
 
   return {
     whiteAccuracy: Math.round(whiteAccuracy * 10) / 10,
@@ -181,6 +179,21 @@ function buildGameStats(analyses: MoveAnalysis[]): GameStats {
     })),
     estimatedWhiteElo: null,
     estimatedBlackElo: null,
+  };
+}
+
+function emptyCounts(): GameClassificationCounts {
+  return {
+    brilliant: 0,
+    great: 0,
+    best: 0,
+    excellent: 0,
+    good: 0,
+    inaccuracy: 0,
+    mistake: 0,
+    blunder: 0,
+    miss: 0,
+    book: 0,
   };
 }
 
@@ -201,9 +214,7 @@ function normaliseScore(raw: number, turn: "w" | "b"): number {
 function terminalSnapshot(fen: string): PositionEvaluationSnapshot {
   try {
     const board = new Chess(fen);
-    if (board.moves().length > 0) {
-      return { fen, score: null, depth: 0 };
-    }
+    if (board.moves().length > 0) return { fen, score: null, depth: 0 };
     if (board.isCheckmate()) {
       return { fen, score: board.turn() === "w" ? -99_999 : 99_999, depth: 0 };
     }
@@ -215,45 +226,32 @@ function terminalSnapshot(fen: string): PositionEvaluationSnapshot {
 
 function resolvePlayedUci(
   fen: string,
-  move: { san: string; from?: string; to?: string },
+  move: { san: string; from?: string; to?: string }
 ): string | null {
   if (move.from && move.to) return `${move.from}${move.to}`;
-
   try {
     const board = new Chess(fen);
     const played = board.move(move.san);
     if (!played) return null;
-    const promotion = played.promotion ?? "";
-    return `${played.from}${played.to}${promotion}`;
+    return `${played.from}${played.to}${played.promotion ?? ""}`;
   } catch {
     return null;
   }
-}
-
-function buildAnalysisCacheKey(
-  positions: string[],
-  moves: Array<{ san: string; ply: number; from?: string; to?: string }>,
-): string {
-  return JSON.stringify({
-    positions,
-    moves: moves.map((move) => ({
-      ply: move.ply,
-      san: move.san,
-      from: move.from ?? null,
-      to: move.to ?? null,
-    })),
-  });
 }
 
 export function useGameAnalysis(
   positions: string[],
   moves: Array<{ san: string; ply: number; from?: string; to?: string }>,
   enabled = true,
+  options?: {
+    gameId?: string;
+    cachedAnnotations?: StoredMoveAnnotation[] | null;
+  }
 ): GameAnalysisResult {
   const workerRef = useRef<Worker | null>(null);
   const cancelRef = useRef(false);
   const bootIdRef = useRef(0);
-  const analysisKey = buildAnalysisCacheKey(positions, moves);
+  const analysisKey = `${options?.gameId ?? ""}:${positions.length}:${moves.length}`;
 
   const [workerReady, setWorkerReady] = useState(false);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -262,9 +260,29 @@ export function useGameAnalysis(
   const [stats, setStats] = useState<GameStats | null>(null);
   const [snapshots, setSnapshots] = useState<PositionEvaluationSnapshot[]>([]);
 
+  // Hydrate immediately if DB cached annotations exist!
   useEffect(() => {
-    if (!enabled) return;
+    const cachedAnn = options?.cachedAnnotations;
+    if (cachedAnn && cachedAnn.length > 0 && positions.length > 1) {
+      const { moves: nextMoves, snapshots: nextSnapshots } = hydrateSnapshotsFromAnnotations(
+        positions,
+        cachedAnn
+      );
+      const nextStats = buildGameStats(nextMoves);
+      gameAnalysisCache.set(analysisKey, {
+        moves: nextMoves,
+        stats: nextStats,
+        snapshots: nextSnapshots,
+      });
+      setMoveAnalyses(nextMoves);
+      setStats(nextStats);
+      setSnapshots(nextSnapshots);
+      setProgress(100);
+      setIsAnalyzing(false);
+      return;
+    }
 
+    if (!enabled) return;
     const cached = gameAnalysisCache.get(analysisKey);
     if (!cached) return;
 
@@ -274,10 +292,13 @@ export function useGameAnalysis(
     setMoveAnalyses(cached.moves);
     setStats(cached.stats);
     setSnapshots(cached.snapshots);
-  }, [analysisKey, enabled]);
+  }, [analysisKey, enabled, options?.cachedAnnotations, positions]);
 
   useEffect(() => {
-    if (enabled && gameAnalysisCache.has(analysisKey)) {
+    if (
+      (options?.cachedAnnotations && options.cachedAnnotations.length > 0) ||
+      (enabled && gameAnalysisCache.has(analysisKey))
+    ) {
       cancelRef.current = true;
       bootIdRef.current += 1;
       setWorkerReady(false);
@@ -301,15 +322,10 @@ export function useGameAnalysis(
     void (async () => {
       try {
         const created = await ensureSharedBackgroundWorker();
-        if (cancelRef.current || bootIdRef.current !== bootId) {
-          return;
-        }
-
-        const worker = created.worker;
-        workerRef.current = worker;
+        if (cancelRef.current || bootIdRef.current !== bootId) return;
+        workerRef.current = created.worker;
         setWorkerReady(true);
       } catch {
-        console.warn("[useGameAnalysis] background engine bootstrap failed");
         if (bootIdRef.current !== bootId) return;
         setWorkerReady(false);
         setIsAnalyzing(false);
@@ -329,10 +345,12 @@ export function useGameAnalysis(
         workerRef.current = null;
       }
     };
-  }, [analysisKey, enabled]);
+  }, [analysisKey, enabled, options?.cachedAnnotations]);
 
   useEffect(() => {
-    if (!workerReady || !enabled || positions.length < 2 || moves.length === 0 || !workerRef.current) return;
+    if (options?.cachedAnnotations && options.cachedAnnotations.length > 0) return;
+    if (!workerReady || !enabled || positions.length < 2 || moves.length === 0 || !workerRef.current)
+      return;
 
     let cancelled = false;
     const worker = workerRef.current;
@@ -432,20 +450,20 @@ export function useGameAnalysis(
 
         for (let i = 0; i < total; i++) {
           if (cancelled || cancelRef.current) break;
-
           nextSnapshots[i] = await evalPosition(worker, positions[i]);
-
           if (!cancelled) {
             setProgress(Math.round(((i + 1) / total) * 100));
             setSnapshots([...nextSnapshots]);
           }
         }
 
-        if (cancelled || cancelRef.current) {
-          return;
-        }
+        if (cancelled || cancelRef.current) return;
 
         const analyses: MoveAnalysis[] = [];
+        const stored: StoredMoveAnnotation[] = [];
+        const whiteCounts = emptyCounts();
+        const blackCounts = emptyCounts();
+
         for (let i = 0; i < moves.length; i++) {
           const previous = nextSnapshots[i];
           const current = nextSnapshots[i + 1];
@@ -458,9 +476,7 @@ export function useGameAnalysis(
             let turn: "w" | "b" = "w";
             try {
               turn = new Chess(positions[i]).turn();
-            } catch {
-              // Use white as a stable fallback if the FEN is malformed.
-            }
+            } catch {}
 
             const classification = classifyReviewedMove({
               parentFen: positions[i],
@@ -471,7 +487,10 @@ export function useGameAnalysis(
             });
             if (!classification) continue;
 
-            const accuracy = getMoveAccuracyFromScores(previous.score, current.score, turn);
+            const accuracy = Math.max(
+              0,
+              Math.min(100, getMoveAccuracyFromScores(previous.score, current.score, turn))
+            );
             analyses.push({
               ply: moves[i].ply,
               san: moves[i].san,
@@ -479,13 +498,23 @@ export function useGameAnalysis(
               classification,
               accuracy,
             });
-          } catch (error) {
-            console.warn("[useGameAnalysis] skipped move during report build", {
-              ply: moves[i]?.ply,
-              fen: positions[i],
-              error,
+
+            const ck = classification as keyof GameClassificationCounts;
+            if (turn === "w" && ck in whiteCounts) whiteCounts[ck]++;
+            if (turn === "b" && ck in blackCounts) blackCounts[ck]++;
+
+            stored.push({
+              ply: moves[i].ply,
+              san: moves[i].san,
+              uci: playedUci,
+              turn,
+              scoreWhite: current.score,
+              bestUci: previous.topMove,
+              secondScoreWhite: previous.secondScore,
+              classification: classification as StoredMoveAnnotation["classification"],
+              accuracy: Math.round(accuracy * 10) / 10,
             });
-          }
+          } catch {}
         }
 
         if (!cancelled) {
@@ -499,17 +528,41 @@ export function useGameAnalysis(
             stats: nextStats,
             snapshots: [...nextSnapshots],
           });
+
+          // Persist to Postgres so next open is instant!
+          if (options?.gameId && stored.length > 0) {
+            const opening = detectOpeningFromPositions(positions);
+            const summary: GameAnalysisSummary = {
+              whiteAccuracy: nextStats.whiteAccuracy,
+              blackAccuracy: nextStats.blackAccuracy,
+              whiteCounts,
+              blackCounts,
+              totalMoves: moves.length,
+            };
+            void getClientAuthHeaders().then((headers) =>
+              fetch("/api/games/analysis", {
+                method: "POST",
+                headers: { "Content-Type": "application/json", ...headers },
+                body: JSON.stringify({
+                  gameId: options.gameId,
+                  openingEco: opening?.eco ?? null,
+                  openingName: opening?.name ?? null,
+                  whiteAccuracy: nextStats.whiteAccuracy,
+                  blackAccuracy: nextStats.blackAccuracy,
+                  analysisSummary: summary,
+                  annotations: stored,
+                }),
+              }).catch(() => undefined)
+            );
+          }
         }
-      } catch (error) {
-        console.warn("[useGameAnalysis] report generation failed", error);
+      } catch {
         if (!cancelled) {
           setMoveAnalyses([]);
           setStats(buildGameStats([]));
         }
       } finally {
-        if (!cancelled) {
-          setIsAnalyzing(false);
-        }
+        if (!cancelled) setIsAnalyzing(false);
       }
     }
 
@@ -522,7 +575,7 @@ export function useGameAnalysis(
         worker.onerror = null;
       }
     };
-  }, [analysisKey, workerReady, enabled, positions, moves]);
+  }, [analysisKey, workerReady, enabled, positions, moves, options?.gameId, options?.cachedAnnotations]);
 
   return {
     isAnalyzing,
