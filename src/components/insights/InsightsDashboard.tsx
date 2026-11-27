@@ -2,10 +2,11 @@
 
 import { useEffect, useState } from "react";
 import { Flame } from "lucide-react";
+import { useAuth } from "@/hooks/useAuth";
 import { getClientAuthHeaders } from "@/lib/supabase";
 import { getAllViewerUsernames, readLinkedAccounts } from "@/lib/linkedAccounts";
 import { MOTIF_META } from "@/lib/motifs";
-import type { GameResult, InsightsData, PuzzlePhase, PuzzleTrainingMode } from "@/types";
+import type { GameResult, InsightsData, PuzzlePhase, PuzzleTrainingMode, TimeControlCategory } from "@/types";
 
 interface InsightsDashboardProps {
   onDrillPuzzles: (filter: {
@@ -23,13 +24,65 @@ interface InsightsDashboardProps {
   onOpenOpeningMistakes: (filter?: { opening?: string; color?: "white" | "black" | "all" }) => void;
 }
 
+const insightsCache = new Map<string, InsightsData>();
+
+function RatingTrendChart({ points }: { points: Array<{ date: string; rating: number; games: number }> }) {
+  if (points.length < 2) {
+    return (
+      <div className="text-xs text-[var(--text-muted)]">
+        Link your username and sync more rated games to plot your rating progression.
+      </div>
+    );
+  }
+  const ratings = points.map((p) => p.rating);
+  const minR = Math.min(...ratings);
+  const maxR = Math.max(...ratings);
+  const span = Math.max(20, maxR - minR);
+  const latest = ratings[ratings.length - 1];
+  const first = ratings[0];
+  const delta = latest - first;
+  const w = 520;
+  const h = 110;
+  const coords = points.map((p, i) => {
+    const x = (i / Math.max(1, points.length - 1)) * w;
+    const y = h - 10 - ((p.rating - minR) / span) * (h - 22);
+    return { x, y, p };
+  });
+  const poly = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
+  const area = `0,${h} ${poly} ${w},${h}`;
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+        <div className="flex items-baseline gap-2">
+          <span className="text-2xl font-extrabold tabular-nums text-[var(--text-primary)]">{latest}</span>
+          <span className={`font-bold tabular-nums ${delta >= 0 ? "text-[var(--green)]" : "text-[var(--red)]"}`}>
+            {delta >= 0 ? `+${delta}` : delta}
+          </span>
+          <span className="text-[11px] text-[var(--text-muted)]">since {points[0].date}</span>
+        </div>
+        <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+          Low {minR} · Peak {maxR}
+        </span>
+      </div>
+      <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-28 overflow-visible">
+        <polygon points={area} fill="var(--green)" opacity="0.14" />
+        <polyline fill="none" stroke="var(--green)" strokeWidth="2.5" strokeLinejoin="round" points={poly} />
+      </svg>
+    </div>
+  );
+}
+
 export default function InsightsDashboard({
   onDrillPuzzles,
   onBrowseGames,
   onOpenOpeningMistakes,
 }: InsightsDashboardProps) {
-  const [data, setData] = useState<InsightsData | null>(null);
-  const [loading, setLoading] = useState(true);
+  const { userId } = useAuth();
+  const [timeControl, setTimeControl] = useState<TimeControlCategory>("all");
+  const initialCacheKey = `${userId ?? "anon"}|${getAllViewerUsernames(readLinkedAccounts()).join(",")}|all`;
+  const [data, setData] = useState<InsightsData | null>(() => insightsCache.get(initialCacheKey) ?? null);
+  const [loading, setLoading] = useState(() => !insightsCache.has(initialCacheKey));
   const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
@@ -45,15 +98,26 @@ export default function InsightsDashboard({
   useEffect(() => {
     let cancelled = false;
     async function load() {
-      setLoading(true);
+      const viewers = getAllViewerUsernames(readLinkedAccounts()).join(",");
+      const key = `${userId ?? "anon"}|${viewers}|${timeControl}`;
+      const hit = insightsCache.get(key);
+      if (hit) {
+        setData(hit);
+        setLoading(false);
+      } else {
+        setLoading(true);
+      }
       try {
-        const viewers = getAllViewerUsernames(readLinkedAccounts()).join(",");
-        const res = await fetch(`/api/insights?viewers=${encodeURIComponent(viewers)}`, {
-          headers: await getClientAuthHeaders(),
-        });
+        const res = await fetch(
+          `/api/insights?viewers=${encodeURIComponent(viewers)}&timeControl=${timeControl}`,
+          { headers: await getClientAuthHeaders() }
+        );
         if (!res.ok) return;
         const json = (await res.json()) as { insights?: InsightsData };
-        if (!cancelled) setData(json.insights ?? null);
+        if (!cancelled && json.insights) {
+          insightsCache.set(key, json.insights);
+          setData(json.insights);
+        }
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -62,7 +126,7 @@ export default function InsightsDashboard({
     return () => {
       cancelled = true;
     };
-  }, [reloadTick]);
+  }, [reloadTick, timeControl, userId]);
 
   if (loading && !data) {
     return (
@@ -126,40 +190,72 @@ export default function InsightsDashboard({
           </p>
         </div>
 
-        {(wStats || bStats) && (
-          <div className="flex flex-wrap gap-2 text-xs">
-            {wStats && wStats.games > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-lg border border-[var(--border)] bg-[#141310] p-0.5 text-xs">
+            {(["all", "bullet", "blitz", "rapid"] as const).map((tc) => (
               <button
+                key={tc}
                 type="button"
-                onClick={() => onBrowseGames({ color: "white" })}
-                className="inline-flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-1.5 hover:border-[var(--accent)] transition"
-                title="Browse White games"
+                onClick={() => setTimeControl(tc)}
+                className={`rounded-md px-2.5 py-1 text-[11px] font-bold capitalize transition ${
+                  timeControl === tc
+                    ? "bg-[var(--bg-elevated)] text-[var(--accent)]"
+                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                }`}
               >
-                <span className="h-2.5 w-2.5 rounded-full bg-[#eae6df]" />
-                <span className="font-bold">White:</span>
-                <span className="text-[var(--green)] font-bold">
-                  {Math.round((wStats.wins / wStats.games) * 100)}% WR
-                </span>
-                <span className="text-[var(--text-muted)]">({wStats.games}g)</span>
+                {tc}
               </button>
-            )}
-            {bStats && bStats.games > 0 && (
-              <button
-                type="button"
-                onClick={() => onBrowseGames({ color: "black" })}
-                className="inline-flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-1.5 hover:border-[var(--accent)] transition"
-                title="Browse Black games"
-              >
-                <span className="h-2.5 w-2.5 rounded-full bg-[#2a2723] border border-[var(--border)]" />
-                <span className="font-bold">Black:</span>
-                <span className="text-[var(--green)] font-bold">
-                  {Math.round((bStats.wins / bStats.games) * 100)}% WR
-                </span>
-                <span className="text-[var(--text-muted)]">({bStats.games}g)</span>
-              </button>
-            )}
+            ))}
           </div>
-        )}
+
+          {(wStats || bStats) && (
+            <div className="flex flex-wrap gap-2 text-xs">
+              {wStats && wStats.games > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onBrowseGames({ color: "white" })}
+                  className="inline-flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-1.5 hover:border-[var(--accent)] transition"
+                  title="Browse White games"
+                >
+                  <span className="h-2.5 w-2.5 rounded-full bg-[#eae6df]" />
+                  <span className="font-bold">White:</span>
+                  <span className="text-[var(--green)] font-bold">
+                    {Math.round((wStats.wins / wStats.games) * 100)}% WR
+                  </span>
+                  <span className="text-[var(--text-muted)]">({wStats.games}g)</span>
+                </button>
+              )}
+              {bStats && bStats.games > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onBrowseGames({ color: "black" })}
+                  className="inline-flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-1.5 hover:border-[var(--accent)] transition"
+                  title="Browse Black games"
+                >
+                  <span className="h-2.5 w-2.5 rounded-full bg-[#2a2723] border border-[var(--border)]" />
+                  <span className="font-bold">Black:</span>
+                  <span className="text-[var(--green)] font-bold">
+                    {Math.round((bStats.wins / bStats.games) * 100)}% WR
+                  </span>
+                  <span className="text-[var(--text-muted)]">({bStats.games}g)</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Rating Trend */}
+      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 flex flex-col gap-2">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+            Rating Progression ({timeControl === "all" ? "All Time Controls" : timeControl})
+          </span>
+          <span className="text-[11px] text-[var(--text-muted)]">
+            {data.summary.totalGames.toLocaleString()} games · {data.summary.avgAccuracy !== null ? `${data.summary.avgAccuracy}% avg acc` : `${Math.round((data.summary.wins / Math.max(1, data.summary.totalGames)) * 100)}% WR`}
+          </span>
+        </div>
+        <RatingTrendChart points={data.ratingHistory ?? []} />
       </div>
 
       {/* Heatmap + Forecast row */}

@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { ArrowRight, BookMarked, Flame, Puzzle } from "lucide-react";
+import { useAuth } from "@/hooks/useAuth";
 import { getClientAuthHeaders } from "@/lib/supabase";
 import { getAllViewerUsernames, readLinkedAccounts } from "@/lib/linkedAccounts";
 import { usePreferences } from "@/lib/preferences";
@@ -27,6 +28,11 @@ interface OverviewDashboardProps {
   onOpenOpeningMistakes: (filter?: { opening?: string; color?: "white" | "black" | "all" }) => void;
 }
 
+const overviewCache = new Map<
+  string,
+  { insights: InsightsData | null; repertoires: Repertoire[]; recentGames: Game[] }
+>();
+
 export default function OverviewDashboard({
   onNavigate,
   onOpenGameReview,
@@ -34,11 +40,14 @@ export default function OverviewDashboard({
   onBrowseGames,
   onOpenOpeningMistakes,
 }: OverviewDashboardProps) {
+  const { userId } = useAuth();
   const [prefs] = usePreferences();
-  const [insights, setInsights] = useState<InsightsData | null>(null);
-  const [repertoires, setRepertoires] = useState<Repertoire[]>([]);
-  const [recentGames, setRecentGames] = useState<Game[]>([]);
-  const [loading, setLoading] = useState(true);
+  const initialKey = `${userId ?? "anon"}|${getAllViewerUsernames(readLinkedAccounts()).join(",")}`;
+  const cachedInit = overviewCache.get(initialKey);
+  const [insights, setInsights] = useState<InsightsData | null>(() => cachedInit?.insights ?? null);
+  const [repertoires, setRepertoires] = useState<Repertoire[]>(() => cachedInit?.repertoires ?? []);
+  const [recentGames, setRecentGames] = useState<Game[]>(() => cachedInit?.recentGames ?? []);
+  const [loading, setLoading] = useState(() => !cachedInit);
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
 
@@ -55,10 +64,19 @@ export default function OverviewDashboard({
   useEffect(() => {
     let cancelled = false;
     async function load() {
-      setLoading(true);
+      const viewers = getAllViewerUsernames(readLinkedAccounts()).join(",");
+      const key = `${userId ?? "anon"}|${viewers}`;
+      const hit = overviewCache.get(key);
+      if (hit) {
+        setInsights(hit.insights);
+        setRepertoires(hit.repertoires);
+        setRecentGames(hit.recentGames);
+        setLoading(false);
+      } else {
+        setLoading(true);
+      }
       setError(null);
       try {
-        const viewers = getAllViewerUsernames(readLinkedAccounts()).join(",");
         const res = await fetch(`/api/insights?viewers=${encodeURIComponent(viewers)}`, {
           headers: await getClientAuthHeaders(),
         });
@@ -72,9 +90,15 @@ export default function OverviewDashboard({
           recentGames?: Game[];
         };
         if (!cancelled) {
-          setInsights(json.insights ?? null);
-          setRepertoires(json.repertoires ?? []);
-          setRecentGames(json.recentGames ?? []);
+          const next = {
+            insights: json.insights ?? null,
+            repertoires: json.repertoires ?? [],
+            recentGames: json.recentGames ?? [],
+          };
+          overviewCache.set(key, next);
+          setInsights(next.insights);
+          setRepertoires(next.repertoires);
+          setRecentGames(next.recentGames);
         }
       } catch {
         if (!cancelled) setError("Network error while loading workspace.");
@@ -86,7 +110,7 @@ export default function OverviewDashboard({
     return () => {
       cancelled = true;
     };
-  }, [reloadTick]);
+  }, [reloadTick, userId]);
 
   if (loading && !insights) {
     return (

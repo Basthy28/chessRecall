@@ -22,14 +22,16 @@ import OpeningExplorer from "@/components/chess/OpeningExplorer";
 import { useLiveAnalysis } from "@/hooks/useLiveAnalysis";
 import { getClientAuthHeaders } from "@/lib/supabase";
 import { getAllViewerUsernames, readLinkedAccounts } from "@/lib/linkedAccounts";
-import { playChessSound, usePreferences } from "@/lib/preferences";
+import { playChessSound, soundForMove, usePreferences } from "@/lib/preferences";
 import type {
   FsrsRatingChoice,
+  HabitWarning,
   OpeningLeak,
   OpeningMistakeItem,
   PuzzlePhase,
   PuzzleTrainingMode,
   Repertoire,
+  RepertoireLineDrill,
   RepertoireNode,
   RepertoireTrainCard,
 } from "@/types";
@@ -236,8 +238,14 @@ export default function RepertoireStudio({
   const [appendPgnText, setAppendPgnText] = useState("");
 
   // Trainer state
+  const [trainStyle, setTrainStyle] = useState<"line" | "sparring" | "single">("line");
   const [trainCards, setTrainCards] = useState<RepertoireTrainCard[]>([]);
+  const [trainLines, setTrainLines] = useState<RepertoireLineDrill[]>([]);
   const [trainIdx, setTrainIdx] = useState(0);
+  const [lineStepIdx, setLineStepIdx] = useState(0);
+  const [lineStepResults, setLineStepResults] = useState<
+    Array<{ node: RepertoireNode; mistakes: number; revealed: boolean }>
+  >([]);
   const [trainMode, setTrainMode] = useState<"due" | "new" | "weak" | "all">("due");
   const [trainRepId, setTrainRepId] = useState<string>("");
   const [trainState, setTrainState] = useState<"playing" | "wrong" | "rating">("playing");
@@ -248,12 +256,17 @@ export default function RepertoireStudio({
   const [trainHintLevel, setTrainHintLevel] = useState<0 | 1 | 2>(0);
   const [trainLoading, setTrainLoading] = useState(false);
 
+  // Habit warnings from auto-generation
+  const [habitWarnings, setHabitWarnings] = useState<HabitWarning[]>([]);
+
   // Opening Leaks state
   const [leaks, setLeaks] = useState<OpeningLeak[]>([]);
   const [leaksLoading, setLeaksLoading] = useState(false);
 
   // Opening Mistakes state
   const [mistakes, setMistakes] = useState<OpeningMistakeItem[]>([]);
+  const [selectedMistakeId, setSelectedMistakeId] = useState<string | null>(null);
+  const [mistakeBoardView, setMistakeBoardView] = useState<"before" | "blunder" | "best">("before");
   const [mistakesSummary, setMistakesSummary] = useState<{
     total: number;
     whiteCount: number;
@@ -299,26 +312,43 @@ export default function RepertoireStudio({
   }, []);
 
   const startTraining = useCallback(
-    async (repId = "", mode: "due" | "new" | "weak" | "all" = trainMode) => {
+    async (
+      repId = "",
+      mode: "due" | "new" | "weak" | "all" = trainMode,
+      style: "line" | "sparring" | "single" = trainStyle
+    ) => {
       setTrainLoading(true);
       setTrainRepId(repId);
       setTrainMode(mode);
+      setTrainStyle(style);
       setSubView("trainer");
       try {
-        const params = new URLSearchParams({ mode, limit: "25" });
+        const drillParam = style === "single" ? "card" : style;
+        const params = new URLSearchParams({ mode, drill: drillParam, limit: "25" });
         if (repId) params.set("repertoireId", repId);
         const res = await fetch(`/api/repertoires/train?${params.toString()}`, {
           headers: await getClientAuthHeaders(),
         });
         if (!res.ok) return;
-        const json = (await res.json()) as { cards?: RepertoireTrainCard[] };
-        setTrainCards(json.cards ?? []);
+        const json = (await res.json()) as {
+          cards?: RepertoireTrainCard[];
+          lines?: RepertoireLineDrill[];
+        };
+        if (style === "single") {
+          setTrainCards(json.cards ?? []);
+          setTrainLines([]);
+        } else {
+          setTrainLines(json.lines ?? []);
+          setTrainCards([]);
+        }
         setTrainIdx(0);
+        setLineStepIdx(0);
+        setLineStepResults([]);
       } finally {
         setTrainLoading(false);
       }
     },
-    [trainMode]
+    [trainMode, trainStyle]
   );
 
   const loadLeaks = useCallback(async () => {
@@ -371,7 +401,14 @@ export default function RepertoireStudio({
               topOpenings: Array<{ name: string; eco: string; count: number; avgDrop: number }>;
             };
           };
-          setMistakes(json.mistakes ?? []);
+          const nextMistakes = json.mistakes ?? [];
+          setMistakes(nextMistakes);
+          setSelectedMistakeId((prev) =>
+            prev && nextMistakes.some((m) => m.puzzle_id === prev)
+              ? prev
+              : nextMistakes[0]?.puzzle_id ?? null
+          );
+          setMistakeBoardView("before");
           if (json.summary) setMistakesSummary(json.summary);
         }
       } finally {
@@ -479,6 +516,7 @@ export default function RepertoireStudio({
         repertoire?: Repertoire;
         importedMoves?: number;
         gamesScanned?: number;
+        habitWarnings?: HabitWarning[];
         error?: string;
       };
       if (!res.ok) {
@@ -491,9 +529,12 @@ export default function RepertoireStudio({
       setNewPgn("");
       setNewStudyUrl("");
       if (createTab === "from-games") {
+        setHabitWarnings(json.habitWarnings ?? []);
         setStatusMsg(
-          `Extracted ${json.importedMoves ?? 0} moves from ${json.gamesScanned ?? 0} recent ${newColor} games.`
+          `Extracted ${json.importedMoves ?? 0} moves from ${json.gamesScanned ?? 0} recent ${newColor} games${json.habitWarnings?.length ? ` · ${json.habitWarnings.length} habit alert(s) flagged` : ""}.`
         );
+      } else {
+        setHabitWarnings([]);
       }
       await loadRepertoires();
       if (json.repertoire) {
@@ -547,9 +588,67 @@ export default function RepertoireStudio({
     setCommentDraft(currentNode?.comment ?? "");
   }, [currentNode]);
 
+  const selectedMistake = useMemo(
+    () => mistakes.find((m) => m.puzzle_id === selectedMistakeId) ?? mistakes[0] ?? null,
+    [mistakes, selectedMistakeId]
+  );
+
+  const mistakePreview = useMemo(() => {
+    if (!selectedMistake) {
+      return {
+        fen: new Chess().fen(),
+        lastMove: undefined as [Key, Key] | undefined,
+        shapes: [] as DrawShape[],
+      };
+    }
+    const base = selectedMistake.fen;
+    const blunderUci = selectedMistake.blunder_move;
+    const bestUci = selectedMistake.solution_move;
+    const applySafe = (uci: string) => {
+      try {
+        const c = new Chess(base);
+        const mv = c.move({
+          from: uci.slice(0, 2),
+          to: uci.slice(2, 4),
+          promotion: uci.length > 4 ? uci[4] : undefined,
+        });
+        return mv ? c.fen() : base;
+      } catch {
+        return base;
+      }
+    };
+    if (mistakeBoardView === "blunder") {
+      return {
+        fen: applySafe(blunderUci),
+        lastMove: [blunderUci.slice(0, 2) as Key, blunderUci.slice(2, 4) as Key] as [Key, Key],
+        shapes: [{ orig: bestUci.slice(0, 2) as Key, dest: bestUci.slice(2, 4) as Key, brush: "green" }] as DrawShape[],
+      };
+    }
+    if (mistakeBoardView === "best") {
+      return {
+        fen: applySafe(bestUci),
+        lastMove: [bestUci.slice(0, 2) as Key, bestUci.slice(2, 4) as Key] as [Key, Key],
+        shapes: [] as DrawShape[],
+      };
+    }
+    return {
+      fen: base,
+      lastMove: undefined as [Key, Key] | undefined,
+      shapes: [
+        { orig: blunderUci.slice(0, 2) as Key, dest: blunderUci.slice(2, 4) as Key, brush: "red" },
+        { orig: bestUci.slice(0, 2) as Key, dest: bestUci.slice(2, 4) as Key, brush: "green" },
+      ] as DrawShape[],
+    };
+  }, [mistakeBoardView, selectedMistake]);
+
+  const liveAnalysisFen = subView === "mistakes" ? mistakePreview.fen : builderFen;
+  const liveAnalysisEnabled =
+    (subView === "builder" && builderSideTab === "engine") ||
+    (subView === "mistakes" && Boolean(selectedMistake));
+
   const { lines: engineLines, depth: engineDepth, isSearching: engineSearching } = useLiveAnalysis(
-    builderFen,
-    subView === "builder" && builderSideTab === "engine"
+    liveAnalysisFen,
+    liveAnalysisEnabled
   );
 
   const builderShapes = useMemo((): DrawShape[] => {
@@ -574,7 +673,7 @@ export default function RepertoireStudio({
           promotion: uci.length > 4 ? uci[4] : "q",
         });
         if (!mv) return;
-        playChessSound(mv.captured ? "capture" : chess.inCheck() ? "check" : "move", prefs.soundEnabled);
+        playChessSound(soundForMove(mv, chess.inCheck()), prefs.soundEnabled);
         const actualUci = `${mv.from}${mv.to}${mv.promotion ?? ""}`;
         const existing = repNodes.find(
           (n) => n.parent_fen === builderFen && n.move_uci === actualUci
@@ -657,11 +756,15 @@ export default function RepertoireStudio({
     }
   }, [activeRep, appendPgnText]);
 
-  // ── Active Recall Trainer step setup ──────────────────────────────────────
-  const currentCard = trainCards[trainIdx] ?? null;
+  // ── Active Recall Trainer step setup (Line / Sparring / Single) ───────────
+  const isLineMode = trainStyle !== "single";
+  const currentCard = !isLineMode ? (trainCards[trainIdx] ?? null) : null;
+  const currentLine = isLineMode ? (trainLines[trainIdx] ?? null) : null;
+  const currentLineStep = currentLine ? (currentLine.steps[lineStepIdx] ?? null) : null;
 
+  // Initialize board for Single Card mode
   useEffect(() => {
-    if (subView !== "trainer" || !currentCard) return;
+    if (subView !== "trainer" || isLineMode || !currentCard) return;
     setTrainState("playing");
     setTrainMistakes(0);
     setTrainRevealed(false);
@@ -669,7 +772,6 @@ export default function RepertoireStudio({
 
     const chess = new Chess();
     const steps = currentCard.line_moves;
-    // Play all moves UP TO target node (parent position of target move)
     let lm: [Key, Key] | undefined;
     for (let i = 0; i < steps.length - 1; i++) {
       const uci = steps[i].move_uci;
@@ -682,12 +784,60 @@ export default function RepertoireStudio({
     }
     setTrainFen(chess.fen());
     setTrainLastMove(lm);
-  }, [currentCard, subView]);
+  }, [currentCard, isLineMode, subView]);
+
+  // Initialize board for Full-Line / Sparring mode
+  useEffect(() => {
+    if (subView !== "trainer" || !isLineMode || !currentLine) return;
+    setTrainState("playing");
+    setTrainMistakes(0);
+    setTrainRevealed(false);
+    setTrainHintLevel(0);
+    setLineStepIdx(0);
+    setLineStepResults([]);
+    setTrainFen(new Chess().fen());
+    setTrainLastMove(undefined);
+  }, [currentLine, isLineMode, subView]);
+
+  // Auto-play opponent's moves in Full-Line / Sparring mode
+  useEffect(() => {
+    if (subView !== "trainer" || !isLineMode || !currentLine || trainState !== "playing") return;
+    const step = currentLine.steps[lineStepIdx];
+    if (!step) {
+      setTrainState("rating");
+      return;
+    }
+    if (step.node.is_user_move) return;
+
+    const timer = window.setTimeout(() => {
+      const expected = step.node.move_uci;
+      setTrainFen(step.node.fen);
+      setTrainLastMove([expected.slice(0, 2) as Key, expected.slice(2, 4) as Key]);
+      const san = step.node.move_san;
+      const oppSound = san.includes("+") || san.includes("#")
+        ? "check"
+        : san === "O-O" || san === "O-O-O"
+          ? "castle"
+          : san.includes("x")
+            ? "capture"
+            : "move";
+      playChessSound(oppSound, prefs.soundEnabled);
+      if (lineStepIdx >= currentLine.steps.length - 1) {
+        setLineStepIdx(currentLine.steps.length);
+        setTrainState("rating");
+      } else {
+        setLineStepIdx((idx) => idx + 1);
+      }
+    }, 260);
+    return () => window.clearTimeout(timer);
+  }, [currentLine, isLineMode, lineStepIdx, prefs.soundEnabled, subView, trainState]);
 
   const handleTrainerMove = useCallback(
     (orig: Key, dest: Key) => {
-      if (!currentCard || trainState !== "playing") return;
-      const expected = currentCard.node.move_uci;
+      if (trainState !== "playing") return;
+      const targetNode = isLineMode ? currentLineStep?.node : currentCard?.node;
+      if (!targetNode) return;
+      const expected = targetNode.move_uci;
       const attempted = `${orig}${dest}`;
 
       if (expected.startsWith(attempted)) {
@@ -702,20 +852,47 @@ export default function RepertoireStudio({
           setTrainLastMove([orig, dest]);
         }
         playChessSound("correct", prefs.soundEnabled);
-        setTrainState("rating");
+
+        if (isLineMode && currentLine) {
+          setLineStepResults((prev) => [
+            ...prev,
+            { node: targetNode, mistakes: trainMistakes, revealed: false },
+          ]);
+          setTrainMistakes(0);
+          setTrainHintLevel(0);
+          if (lineStepIdx >= currentLine.steps.length - 1) {
+            setLineStepIdx(currentLine.steps.length);
+            setTrainState("rating");
+          } else {
+            setLineStepIdx((idx) => idx + 1);
+          }
+        } else {
+          setTrainState("rating");
+        }
       } else {
         playChessSound("wrong", prefs.soundEnabled);
         setTrainMistakes((m) => m + 1);
         setTrainState("wrong");
-        window.setTimeout(() => setTrainState("playing"), 700);
+        window.setTimeout(() => setTrainState("playing"), 650);
       }
     },
-    [currentCard, prefs.soundEnabled, trainFen, trainState]
+    [
+      currentCard?.node,
+      currentLine,
+      currentLineStep?.node,
+      isLineMode,
+      lineStepIdx,
+      prefs.soundEnabled,
+      trainFen,
+      trainMistakes,
+      trainState,
+    ]
   );
 
   const handleRevealTrainMove = useCallback(() => {
-    if (!currentCard) return;
-    const expected = currentCard.node.move_uci;
+    const targetNode = isLineMode ? currentLineStep?.node : currentCard?.node;
+    if (!targetNode) return;
+    const expected = targetNode.move_uci;
     const chess = new Chess(trainFen);
     const mv = chess.move({
       from: expected.slice(0, 2),
@@ -726,12 +903,65 @@ export default function RepertoireStudio({
       setTrainFen(chess.fen());
       setTrainLastMove([expected.slice(0, 2) as Key, expected.slice(2, 4) as Key]);
     }
-    setTrainRevealed(true);
-    setTrainState("rating");
-  }, [currentCard, trainFen]);
+    if (isLineMode && currentLine) {
+      setLineStepResults((prev) => [
+        ...prev,
+        { node: targetNode, mistakes: trainMistakes, revealed: true },
+      ]);
+      setTrainMistakes(0);
+      setTrainHintLevel(0);
+      if (lineStepIdx >= currentLine.steps.length - 1) {
+        setLineStepIdx(currentLine.steps.length);
+        setTrainState("rating");
+      } else {
+        setLineStepIdx((idx) => idx + 1);
+      }
+    } else {
+      setTrainRevealed(true);
+      setTrainState("rating");
+    }
+  }, [currentCard?.node, currentLine, currentLineStep?.node, isLineMode, lineStepIdx, trainFen, trainMistakes]);
 
   const handleRateCard = useCallback(
     async (choice: FsrsRatingChoice) => {
+      if (isLineMode) {
+        if (!currentLine) return;
+        const results = lineStepResults.map((r) => {
+          const capped: FsrsRatingChoice = r.revealed
+            ? "again"
+            : r.mistakes > 0 && (choice === "good" || choice === "easy")
+              ? "hard"
+              : choice;
+          return {
+            nodeId: r.node.id,
+            choice: capped,
+            mistakes: r.mistakes,
+            revealed: r.revealed,
+          };
+        });
+        const res = await fetch("/api/repertoires/train", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json", ...(await getClientAuthHeaders()) },
+          body: JSON.stringify({ results }),
+        });
+        const resJson = (await res.json().catch(() => ({}))) as { ok?: boolean };
+        if (!res.ok || resJson.ok === false) {
+          setStatusMsg("Could not save line ratings. Please retry.");
+          return;
+        }
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new Event("chessrecall:progress-updated"));
+        }
+        if (trainIdx >= trainLines.length - 1) {
+          playChessSound("complete", prefs.soundEnabled);
+          setTrainIdx(trainLines.length);
+          void loadRepertoires();
+        } else {
+          setTrainIdx((i) => i + 1);
+        }
+        return;
+      }
+
       if (!currentCard) return;
       const res = await fetch("/api/repertoires/train", {
         method: "PATCH",
@@ -743,7 +973,8 @@ export default function RepertoireStudio({
           revealed: trainRevealed,
         }),
       });
-      if (!res.ok) {
+      const resJson = (await res.json().catch(() => ({}))) as { ok?: boolean };
+      if (!res.ok || resJson.ok === false) {
         setStatusMsg("Could not save rating. Please retry.");
         return;
       }
@@ -758,7 +989,19 @@ export default function RepertoireStudio({
         setTrainIdx((i) => i + 1);
       }
     },
-    [currentCard, loadRepertoires, prefs.soundEnabled, trainCards.length, trainIdx, trainMistakes, trainRevealed]
+    [
+      currentCard,
+      currentLine,
+      isLineMode,
+      lineStepResults,
+      loadRepertoires,
+      prefs.soundEnabled,
+      trainCards.length,
+      trainIdx,
+      trainLines.length,
+      trainMistakes,
+      trainRevealed,
+    ]
   );
 
   useEffect(() => {
@@ -773,14 +1016,15 @@ export default function RepertoireStudio({
     return () => window.removeEventListener("keydown", onKey);
   }, [handleRateCard, subView, trainState]);
 
+  const activeTrainNode = isLineMode ? (currentLineStep?.node ?? null) : (currentCard?.node ?? null);
   const trainerHintSquare: Key | null =
-    trainHintLevel >= 1 && currentCard ? (currentCard.node.move_uci.slice(0, 2) as Key) : null;
+    trainHintLevel >= 1 && activeTrainNode ? (activeTrainNode.move_uci.slice(0, 2) as Key) : null;
   const trainerShapes: DrawShape[] =
-    trainHintLevel >= 2 && currentCard
+    trainHintLevel >= 2 && activeTrainNode
       ? [
           {
-            orig: currentCard.node.move_uci.slice(0, 2) as Key,
-            dest: currentCard.node.move_uci.slice(2, 4) as Key,
+            orig: activeTrainNode.move_uci.slice(0, 2) as Key,
+            dest: activeTrainNode.move_uci.slice(2, 4) as Key,
             brush: "green",
           },
         ]
@@ -1044,6 +1288,14 @@ export default function RepertoireStudio({
 
   // ── RENDER: ACTIVE RECALL TRAINER (FSRS) ──────────────────────────────────
   if (subView === "trainer") {
+    const activeTotal = isLineMode ? trainLines.length : trainCards.length;
+    const activeItem = isLineMode ? currentLine : currentCard;
+    const activeOrientation = activeItem?.repertoire_color ?? "white";
+    const activeName = activeItem?.repertoire_name ?? "";
+    const isBoardWaitingUser = isLineMode
+      ? trainState === "playing" && Boolean(currentLineStep?.node.is_user_move)
+      : trainState === "playing";
+
     return (
       <div className="flex flex-1 flex-col min-h-0 bg-[var(--bg-base)]">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5">
@@ -1056,50 +1308,82 @@ export default function RepertoireStudio({
               <ArrowLeft className="h-3.5 w-3.5" /> Repertoires
             </button>
             <div className="text-sm font-bold text-[var(--text-primary)]">
-              Active Recall Trainer {currentCard ? `· ${currentCard.repertoire_name}` : ""}
+              Repertoire Drill {activeName ? `· ${activeName}` : ""}
             </div>
           </div>
-          <div className="flex items-center gap-1.5">
-            {(["due", "new", "weak", "all"] as const).map((m) => (
-              <button
-                key={m}
-                type="button"
-                onClick={() => void startTraining(trainRepId, m)}
-                className={`rounded-md border px-2.5 py-1 text-xs font-semibold capitalize transition ${
-                  trainMode === m
-                    ? "border-[var(--accent)]/40 bg-[var(--accent-dim)] text-[var(--accent)]"
-                    : "border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                {m}
-              </button>
-            ))}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-lg border border-[var(--border)] bg-[#141310] p-0.5">
+              {(
+                [
+                  { id: "line", label: "Full Lines" },
+                  { id: "sparring", label: "Sparring" },
+                  { id: "single", label: "Single Moves" },
+                ] as const
+              ).map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => void startTraining(trainRepId, trainMode, s.id)}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-bold transition ${
+                    trainStyle === s.id
+                      ? "bg-[var(--bg-elevated)] text-[var(--accent)]"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {s.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-1">
+              {(["due", "new", "weak", "all"] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => void startTraining(trainRepId, m, trainStyle)}
+                  className={`rounded-md border px-2 py-1 text-xs font-semibold capitalize transition ${
+                    trainMode === m
+                      ? "border-[var(--accent)]/40 bg-[var(--accent-dim)] text-[var(--accent)]"
+                      : "border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {m}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
+
+        {statusMsg && (
+          <div className="border-b border-[var(--accent)]/30 bg-[var(--accent-dim)] px-4 py-1.5 text-xs font-semibold text-[var(--accent)]">
+            {statusMsg}
+          </div>
+        )}
 
         {trainLoading ? (
           <div className="flex flex-1 items-center justify-center text-sm text-[var(--text-muted)]">
             Loading FSRS repertoire queue…
           </div>
-        ) : trainCards.length === 0 || trainIdx >= trainCards.length || !currentCard ? (
+        ) : activeTotal === 0 || trainIdx >= activeTotal || !activeItem ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-4 p-8 text-center">
             <div className="flex h-16 w-16 items-center justify-center rounded-full border border-[var(--green)]/30 bg-[var(--green-dim)]">
               <CheckCircle2 className="h-8 w-8 text-[var(--green)]" />
             </div>
             <div>
               <h3 className="text-lg font-bold text-[var(--text-primary)]">
-                {trainCards.length === 0 ? "Nothing due in this mode!" : "Repertoire session complete!"}
+                {activeTotal === 0 ? "Nothing due in this mode!" : "Repertoire session complete!"}
               </h3>
               <p className="mt-1 max-w-sm text-xs text-[var(--text-muted)]">
-                {trainCards.length === 0
-                  ? "Switch to 'New' or 'All' to drill more lines, or clone a curated opening."
-                  : `You drilled ${trainCards.length} opening position(s) with FSRS scheduling.`}
+                {activeTotal === 0
+                  ? "Switch to 'New' or 'All', or import lines from your own games."
+                  : `You drilled ${activeTotal} ${isLineMode ? "opening line(s)" : "position(s)"} with FSRS scheduling.`}
               </p>
             </div>
             <div className="flex gap-2">
               <button
                 type="button"
-                onClick={() => void startTraining(trainRepId, "all")}
+                onClick={() => void startTraining(trainRepId, "all", trainStyle)}
                 className="rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)] px-4 py-2 text-xs font-semibold hover:bg-[var(--bg-hover)]"
               >
                 Drill All Lines
@@ -1119,11 +1403,13 @@ export default function RepertoireStudio({
               <div className="flex w-full max-w-[min(640px,calc(100vh-220px))] items-center justify-between text-xs">
                 <div className="flex items-center gap-2">
                   <span className="font-bold text-[var(--text-primary)]">
-                    Card {trainIdx + 1} / {trainCards.length}
+                    {isLineMode ? "Line" : "Card"} {trainIdx + 1} / {activeTotal}
                   </span>
-                  {currentCard.node.opening_name && (
-                    <span className="rounded-full border border-[var(--border)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]">
-                      {currentCard.node.opening_eco} · {currentCard.node.opening_name}
+                  {(isLineMode ? currentLine?.opening_name : currentCard?.node.opening_name) && (
+                    <span className="rounded-full border border-[var(--border)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] truncate max-w-[230px]">
+                      {isLineMode
+                        ? currentLine?.opening_name
+                        : `${currentCard?.node.opening_eco ?? ""} · ${currentCard?.node.opening_name}`}
                     </span>
                   )}
                 </div>
@@ -1139,17 +1425,21 @@ export default function RepertoireStudio({
                   {trainState === "wrong"
                     ? "Not your repertoire move — try again"
                     : trainState === "rating"
-                      ? `Correct: ${currentCard.node.move_san}`
-                      : `Play ${currentCard.repertoire_color}'s move`}
+                      ? isLineMode
+                        ? `Line complete (${lineStepResults.filter((r) => !r.revealed && r.mistakes === 0).length}/${lineStepResults.length} clean)`
+                        : `Correct: ${currentCard?.node.move_san ?? ""}`
+                      : isLineMode && currentLineStep && !currentLineStep.node.is_user_move
+                        ? "Opponent responding…"
+                        : `Play ${activeOrientation}'s move`}
                 </span>
               </div>
 
               <div className="w-full max-w-[min(640px,calc(100vh-220px))] shadow-[var(--shadow-board)] rounded-lg">
                 <ChessBoard
                   fen={trainFen}
-                  orientation={currentCard.repertoire_color}
+                  orientation={activeOrientation}
                   lastMove={trainLastMove}
-                  interactive={trainState === "playing"}
+                  interactive={isBoardWaitingUser}
                   showCoordinates={prefs.showCoordinates}
                   theme={prefs.boardTheme}
                   highlightSquare={trainerHintSquare}
@@ -1162,27 +1452,34 @@ export default function RepertoireStudio({
                 <div className="flex w-full max-w-[min(640px,calc(100vh-220px))] gap-2">
                   <button
                     type="button"
+                    disabled={!isBoardWaitingUser}
                     onClick={() => setTrainHintLevel((h) => (h < 2 ? ((h + 1) as 0 | 1 | 2) : 2))}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)] px-3.5 py-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)] px-3.5 py-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
                   >
                     <Lightbulb className="h-3.5 w-3.5 text-[var(--accent)]" />
                     {trainHintLevel === 0 ? "Hint (Piece)" : trainHintLevel === 1 ? "Hint (Arrow)" : "Arrow Shown"}
                   </button>
                   <button
                     type="button"
+                    disabled={!isBoardWaitingUser}
                     onClick={handleRevealTrainMove}
-                    className="flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)] px-4 py-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                    className="flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)] px-4 py-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
                   >
                     Reveal Move
                   </button>
                 </div>
               ) : (
                 <div className="w-full max-w-[min(640px,calc(100vh-220px))] rounded-xl border border-[var(--green)]/30 bg-[var(--bg-surface)] p-3.5 flex flex-col gap-3">
-                  {currentCard.node.comment && (
+                  {!isLineMode && currentCard?.node.comment && (
                     <div className="rounded-lg border border-[var(--border-subtle)] bg-[#141310] p-2.5 text-xs text-[var(--text-secondary)]">
                       {currentCard.node.comment}
                     </div>
                   )}
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    {isLineMode
+                      ? `Rate line recall — updates FSRS on ${lineStepResults.length} move(s) you played:`
+                      : "Rate move recall (FSRS):"}
+                  </div>
                   <div className="grid grid-cols-4 gap-2">
                     {FSRS_BUTTONS.map((btn) => (
                       <button
@@ -1193,7 +1490,7 @@ export default function RepertoireStudio({
                       >
                         <span className="text-xs font-bold">{btn.label}</span>
                         <span className="text-[10px] opacity-80">
-                          {currentCard.node.fsrs_previews?.[btn.key] ?? ""} [{btn.shortcut}]
+                          {(!isLineMode ? currentCard?.node.fsrs_previews?.[btn.key] : "") ?? ""} [{btn.shortcut}]
                         </span>
                       </button>
                     ))}
@@ -1202,41 +1499,74 @@ export default function RepertoireStudio({
               )}
             </div>
 
-            <aside className="border-t lg:border-t-0 lg:border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 flex flex-col gap-4">
+            <aside className="border-t lg:border-t-0 lg:border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 flex flex-col gap-4 overflow-y-auto">
               <div>
                 <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-                  Line So Far
+                  {isLineMode ? "Line Walkthrough" : "Line So Far"}
                 </div>
-                <div className="mt-2 flex flex-wrap gap-1.5">
-                  {currentCard.line_moves.slice(0, -1).map((m, i) => (
-                    <span
-                      key={i}
-                      className="rounded border border-[var(--border-subtle)] bg-[#141310] px-2 py-0.5 font-mono text-xs text-[var(--text-secondary)]"
-                    >
-                      {m.ply % 2 === 1 ? `${Math.ceil(m.ply / 2)}. ` : ""}
-                      {m.move_san}
+                {isLineMode && currentLine ? (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {currentLine.steps.map((st, idx) => {
+                      const isPlayed = idx < lineStepIdx;
+                      const isCurrent = idx === lineStepIdx && trainState !== "rating";
+                      const res = lineStepResults.find((r) => r.node.id === st.node.id);
+                      const prefix = st.node.ply % 2 === 1 ? `${Math.ceil(st.node.ply / 2)}. ` : "";
+                      const pillStyle = !st.node.is_user_move
+                        ? isPlayed
+                          ? "border-[var(--border-subtle)] bg-[#141310] text-[var(--text-muted)]"
+                          : "border-transparent bg-transparent text-[var(--text-muted)]/40"
+                        : res
+                          ? !res.revealed && res.mistakes === 0
+                            ? "border-[var(--green)]/40 bg-[var(--green-dim)] text-[var(--green)] font-bold"
+                            : "border-[var(--orange)]/40 bg-[var(--orange-dim)] text-[var(--orange)] font-bold"
+                          : isCurrent
+                            ? "border-[var(--accent)]/50 bg-[var(--accent-dim)] text-[var(--accent)] font-bold"
+                            : "border-[var(--border-subtle)] bg-[#141310] text-[var(--text-muted)]/40";
+                      return (
+                        <span
+                          key={st.node.id}
+                          className={`rounded border px-2 py-0.5 font-mono text-xs ${pillStyle}`}
+                        >
+                          {prefix}
+                          {isPlayed || !st.node.is_user_move ? (isPlayed ? st.node.move_san : "…") : isCurrent ? "?" : "…"}
+                        </span>
+                      );
+                    })}
+                  </div>
+                ) : currentCard ? (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {currentCard.line_moves.slice(0, -1).map((m, i) => (
+                      <span
+                        key={i}
+                        className="rounded border border-[var(--border-subtle)] bg-[#141310] px-2 py-0.5 font-mono text-xs text-[var(--text-secondary)]"
+                      >
+                        {m.ply % 2 === 1 ? `${Math.ceil(m.ply / 2)}. ` : ""}
+                        {m.move_san}
+                      </span>
+                    ))}
+                    <span className="rounded border border-[var(--accent)]/40 bg-[var(--accent-dim)] px-2 py-0.5 font-mono text-xs font-bold text-[var(--accent)]">
+                      {trainState === "rating" ? currentCard.node.move_san : "?"}
                     </span>
-                  ))}
-                  <span className="rounded border border-[var(--accent)]/40 bg-[var(--accent-dim)] px-2 py-0.5 font-mono text-xs font-bold text-[var(--accent)]">
-                    {trainState === "rating" ? currentCard.node.move_san : "?"}
-                  </span>
-                </div>
+                  </div>
+                ) : null}
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
-                <div className="rounded-lg border border-[var(--border-subtle)] bg-[#141310] p-2.5">
-                  <div className="text-[10px] uppercase text-[var(--text-muted)]">Reps</div>
-                  <div className="mt-0.5 text-base font-bold">{currentCard.node.fsrs_reps}</div>
-                </div>
-                <div className="rounded-lg border border-[var(--border-subtle)] bg-[#141310] p-2.5">
-                  <div className="text-[10px] uppercase text-[var(--text-muted)]">Stability</div>
-                  <div className="mt-0.5 text-base font-bold">
-                    {currentCard.node.fsrs_stability > 0
-                      ? `${currentCard.node.fsrs_stability.toFixed(1)}d`
-                      : "New"}
+              {!isLineMode && currentCard && (
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[#141310] p-2.5">
+                    <div className="text-[10px] uppercase text-[var(--text-muted)]">Reps</div>
+                    <div className="mt-0.5 text-base font-bold">{currentCard.node.fsrs_reps}</div>
+                  </div>
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[#141310] p-2.5">
+                    <div className="text-[10px] uppercase text-[var(--text-muted)]">Stability</div>
+                    <div className="mt-0.5 text-base font-bold">
+                      {currentCard.node.fsrs_stability > 0
+                        ? `${currentCard.node.fsrs_stability.toFixed(1)}d`
+                        : "New"}
+                    </div>
                   </div>
                 </div>
-              </div>
+              )}
             </aside>
           </div>
         )}
@@ -1379,47 +1709,166 @@ export default function RepertoireStudio({
             No opening mistakes match the current filters.
           </div>
         ) : (
-          <div className="grid gap-2.5">
-            {mistakes.map((m) => (
-              <div
-                key={m.puzzle_id}
-                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 hover:border-[var(--border)]"
-              >
-                <div className="flex flex-col gap-1 min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                    <span className="rounded bg-[var(--orange-dim)] px-2 py-0.5 text-[10px] font-bold uppercase text-[var(--orange)]">
-                      Move {m.move_number} · {m.player_color}
-                    </span>
-                    <span className="rounded bg-[var(--red-dim)] px-2 py-0.5 font-mono text-[10px] font-bold text-[var(--red)]">
-                      -{(m.eval_drop / 100).toFixed(2)}p
-                    </span>
-                    {m.opening_name && (
-                      <span className="font-bold text-[var(--text-primary)] truncate">
-                        {m.opening_eco ? `${m.opening_eco} · ` : ""}
-                        {m.opening_name}
-                      </span>
-                    )}
+          <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_390px] gap-4 items-start">
+            {/* Mistake rows list */}
+            <div className="grid gap-2">
+              {mistakes.map((m) => {
+                const isSelected = selectedMistake?.puzzle_id === m.puzzle_id;
+                return (
+                  <div
+                    key={m.puzzle_id}
+                    onClick={() => {
+                      setSelectedMistakeId(m.puzzle_id);
+                      setMistakeBoardView("before");
+                    }}
+                    className={`cursor-pointer flex flex-wrap items-center justify-between gap-3 rounded-xl border p-3.5 transition ${
+                      isSelected
+                        ? "border-[var(--accent)] bg-[var(--accent-dim)]/30"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border)]"
+                    }`}
+                  >
+                    <div className="flex flex-col gap-1 min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="rounded bg-[var(--orange-dim)] px-2 py-0.5 text-[10px] font-bold uppercase text-[var(--orange)]">
+                          Move {m.move_number} · {m.player_color}
+                        </span>
+                        <span className="rounded bg-[var(--red-dim)] px-2 py-0.5 font-mono text-[10px] font-bold text-[var(--red)]">
+                          -{(m.eval_drop / 100).toFixed(2)}p
+                        </span>
+                        {m.opening_name && (
+                          <span className="font-bold text-[var(--text-primary)] truncate">
+                            {m.opening_eco ? `${m.opening_eco} · ` : ""}
+                            {m.opening_name}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-xs text-[var(--text-secondary)]">
+                        vs <b>{m.opponent}</b> ({m.game_result}) — Played{" "}
+                        <span className="font-mono font-bold text-[var(--red)]">{m.blunder_san}</span>{" "}
+                        instead of best{" "}
+                        <span className="font-mono font-bold text-[var(--green)]">{m.solution_san}</span>
+                        <span className="ml-2 text-[11px] text-[var(--text-muted)]">
+                          · {new Date(m.played_at).toLocaleDateString()}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                      {m.fix_pgn && (
+                        <button
+                          type="button"
+                          disabled={addedMistakeIds.has(m.puzzle_id)}
+                          onClick={() => void handleAddMistakeToRepertoire(m)}
+                          className="rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-dim)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent)] hover:bg-[var(--accent)]/25 disabled:opacity-50"
+                        >
+                          {addedMistakeIds.has(m.puzzle_id) ? "Saved" : "+ Add Line"}
+                        </button>
+                      )}
+                      {onOpenGameReview && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenGameReview({
+                              gameId: m.game_id,
+                              reviewIndex: m.ply,
+                              sidebarTab: "report",
+                              viewerColor: m.player_color,
+                            })
+                          }
+                          className="rounded-lg border border-[var(--green)]/40 bg-[var(--green-dim)] px-2.5 py-1 text-[11px] font-bold text-[var(--green)] hover:bg-[var(--green)]/25"
+                        >
+                          Review
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <div className="text-xs text-[var(--text-secondary)]">
-                    vs <b>{m.opponent}</b> ({m.game_result}) — Played{" "}
-                    <span className="font-mono font-bold text-[var(--red)]">{m.blunder_san}</span>{" "}
-                    instead of best{" "}
-                    <span className="font-mono font-bold text-[var(--green)]">{m.solution_san}</span>
-                    <span className="ml-2 text-[11px] text-[var(--text-muted)]">
-                      · {new Date(m.played_at).toLocaleDateString()}
-                    </span>
+                );
+              })}
+            </div>
+
+            {/* Sticky Split-Screen Position Inspector */}
+            {selectedMistake && (
+              <div className="xl:sticky xl:top-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-[var(--text-primary)] truncate">
+                    {selectedMistake.opening_name ?? "Opening Position"} (Move {selectedMistake.move_number})
+                  </span>
+                  <div className="inline-flex rounded-md border border-[var(--border)] bg-[#141310] p-0.5 text-[10px] font-bold">
+                    {(["before", "blunder", "best"] as const).map((view) => (
+                      <button
+                        key={view}
+                        type="button"
+                        onClick={() => setMistakeBoardView(view)}
+                        className={`rounded px-2 py-0.5 capitalize ${
+                          mistakeBoardView === view
+                            ? "bg-[var(--bg-elevated)] text-[var(--accent)]"
+                            : "text-[var(--text-muted)]"
+                        }`}
+                      >
+                        {view}
+                      </button>
+                    ))}
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                  {m.fix_pgn && (
+                <div className="w-full rounded-lg overflow-hidden shadow-[var(--shadow-board)]">
+                  <ChessBoard
+                    fen={mistakePreview.fen}
+                    orientation={selectedMistake.player_color}
+                    lastMove={mistakePreview.lastMove}
+                    interactive={false}
+                    showCoordinates={prefs.showCoordinates}
+                    theme={prefs.boardTheme}
+                    shapes={mistakePreview.shapes}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between text-xs rounded-lg border border-[var(--border-subtle)] bg-[#141310] px-3 py-2">
+                  <span>
+                    Blunder:{" "}
+                    <b className="font-mono text-[var(--red)]">{selectedMistake.blunder_san}</b>
+                  </span>
+                  <span>
+                    Best:{" "}
+                    <b className="font-mono text-[var(--green)]">{selectedMistake.solution_san}</b>
+                  </span>
+                  <span className="font-mono text-[var(--orange)]">
+                    -{(selectedMistake.eval_drop / 100).toFixed(2)}p
+                  </span>
+                </div>
+
+                <div className="flex flex-col gap-1">
+                  <div className="flex items-center justify-between text-[10px] font-bold uppercase text-[var(--text-muted)]">
+                    <span>SF18 Continuation</span>
+                    <span className="text-[var(--green)] font-mono">
+                      {engineDepth > 0 ? `d${engineDepth}` : engineSearching ? "…" : "—"}
+                    </span>
+                  </div>
+                  {engineLines.slice(0, 2).map((line, i) => (
+                    <div
+                      key={i}
+                      className="flex items-center gap-2 rounded border border-[var(--border-subtle)] bg-[#141310] px-2.5 py-1 text-[11px]"
+                    >
+                      <span className="font-mono font-bold text-[var(--accent)] w-11">
+                        {line.score >= 0 ? `+${(line.score / 100).toFixed(2)}` : (line.score / 100).toFixed(2)}
+                      </span>
+                      <span className="font-bold">{line.san}</span>
+                      <span className="truncate text-[var(--text-muted)]">
+                        {line.pv.split(" ").slice(1).join(" ")}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {selectedMistake.fix_pgn && (
                     <button
                       type="button"
-                      disabled={addedMistakeIds.has(m.puzzle_id)}
-                      onClick={() => void handleAddMistakeToRepertoire(m)}
-                      className="rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-dim)] px-2.5 py-1.5 text-[11px] font-bold text-[var(--accent)] hover:bg-[var(--accent)]/25 disabled:opacity-50"
+                      disabled={addedMistakeIds.has(selectedMistake.puzzle_id)}
+                      onClick={() => void handleAddMistakeToRepertoire(selectedMistake)}
+                      className="flex-1 rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-dim)] py-1.5 text-xs font-bold text-[var(--accent)] hover:bg-[var(--accent)]/25 disabled:opacity-50"
                     >
-                      {addedMistakeIds.has(m.puzzle_id) ? "Saved to Rep" : "+ Add Line"}
+                      {addedMistakeIds.has(selectedMistake.puzzle_id) ? "Saved to Rep" : "+ Add Line"}
                     </button>
                   )}
                   {onDrillPuzzles && (
@@ -1428,34 +1877,18 @@ export default function RepertoireStudio({
                       onClick={() =>
                         onDrillPuzzles({
                           phase: "opening",
-                          opening: m.opening_family,
-                          color: m.player_color,
+                          opening: selectedMistake.opening_family,
+                          color: selectedMistake.player_color,
                         })
                       }
-                      className="rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                      className="rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-semibold hover:bg-[var(--bg-hover)]"
                     >
                       Drill Opening
                     </button>
                   )}
-                  {onOpenGameReview && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onOpenGameReview({
-                          gameId: m.game_id,
-                          reviewIndex: m.ply,
-                          sidebarTab: "report",
-                          viewerColor: m.player_color,
-                        })
-                      }
-                      className="rounded-lg border border-[var(--green)]/40 bg-[var(--green-dim)] px-2.5 py-1.5 text-[11px] font-bold text-[var(--green)] hover:bg-[var(--green)]/25"
-                    >
-                      Review Move
-                    </button>
-                  )}
                 </div>
               </div>
-            ))}
+            )}
           </div>
         )}
       </div>
@@ -1616,6 +2049,37 @@ export default function RepertoireStudio({
       {statusMsg && (
         <div className="rounded-lg border border-[var(--accent)]/30 bg-[var(--accent-dim)] px-3.5 py-2 text-xs font-semibold text-[var(--accent)]">
           {statusMsg}
+        </div>
+      )}
+
+      {habitWarnings.length > 0 && (
+        <div className="rounded-xl border border-[var(--orange)]/35 bg-[var(--orange-dim)]/50 p-4 flex flex-col gap-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-bold text-[var(--orange)]">
+              Opening Habit Alerts from Your Games ({habitWarnings.length})
+            </span>
+            <button
+              type="button"
+              onClick={() => setHabitWarnings([])}
+              className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            >
+              Dismiss
+            </button>
+          </div>
+          <div className="grid gap-1.5 sm:grid-cols-2">
+            {habitWarnings.slice(0, 6).map((w, idx) => (
+              <div
+                key={`${w.ply}-${w.moveUci}-${idx}`}
+                className="rounded-lg border border-[var(--border-subtle)] bg-[#141310] px-3 py-2 text-xs"
+              >
+                <span className="font-mono font-bold text-[var(--red)]">
+                  Move {Math.ceil(w.ply / 2)}: {w.moveSan}
+                </span>{" "}
+                <span className="text-[var(--text-muted)]">({w.games}g, {w.winRate}% score)</span>
+                <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">{w.reason}</div>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 

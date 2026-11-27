@@ -10,7 +10,7 @@ import {
   getMoveAccuracyFromScores,
   type PositionEvaluationSnapshot,
 } from "@/lib/reviewReporter";
-import { hydrateSnapshotsFromAnnotations } from "@/lib/reviewHydration";
+import { computePhaseAccuracy, hydrateSnapshotsFromAnnotations } from "@/lib/reviewHydration";
 import type { GameAnalysisSummary, GameClassificationCounts, StoredMoveAnnotation } from "@/types";
 
 const PRIMARY_ENGINE_URL = "https://r2.chessrecall.qzz.io/stockfish/stockfish-18-single.js";
@@ -29,6 +29,12 @@ export interface MoveAnalysis {
   accuracy: number;
 }
 
+export interface PhaseAccuracySummary {
+  opening: { white: number | null; black: number | null };
+  middlegame: { white: number | null; black: number | null };
+  endgame: { white: number | null; black: number | null };
+}
+
 export interface GameStats {
   whiteAccuracy: number;
   blackAccuracy: number;
@@ -37,6 +43,7 @@ export interface GameStats {
     white: number;
     black: number;
   }>;
+  phaseAccuracy?: PhaseAccuracySummary;
   estimatedWhiteElo: number | null;
   estimatedBlackElo: number | null;
 }
@@ -157,7 +164,7 @@ const REPORT_CLASSIFICATION_ORDER: MoveClassification[] = [
   "book",
 ];
 
-function buildGameStats(analyses: MoveAnalysis[]): GameStats {
+function buildGameStats(analyses: MoveAnalysis[], positions?: string[]): GameStats {
   const whiteMoves = analyses.filter((move) => move.turn === "w");
   const blackMoves = analyses.filter((move) => move.turn === "b");
   const whiteAccuracy =
@@ -177,6 +184,7 @@ function buildGameStats(analyses: MoveAnalysis[]): GameStats {
       white: whiteMoves.filter((move) => move.classification === classification).length,
       black: blackMoves.filter((move) => move.classification === classification).length,
     })),
+    phaseAccuracy: analyses.length > 0 ? computePhaseAccuracy(analyses, positions) : undefined,
     estimatedWhiteElo: null,
     estimatedBlackElo: null,
   };
@@ -268,7 +276,7 @@ export function useGameAnalysis(
         positions,
         cachedAnn
       );
-      const nextStats = buildGameStats(nextMoves);
+      const nextStats = buildGameStats(nextMoves, positions);
       gameAnalysisCache.set(analysisKey, {
         moves: nextMoves,
         stats: nextStats,
@@ -520,7 +528,7 @@ export function useGameAnalysis(
         if (!cancelled) {
           setMoveAnalyses(analyses);
           setSnapshots([...nextSnapshots]);
-          const nextStats = buildGameStats(analyses);
+          const nextStats = buildGameStats(analyses, positions);
           setStats(nextStats);
           setProgress(100);
           gameAnalysisCache.set(analysisKey, {

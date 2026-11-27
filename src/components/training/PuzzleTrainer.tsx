@@ -18,7 +18,7 @@ import { useLiveAnalysis } from "@/hooks/useLiveAnalysis";
 import { classifyMove } from "@/lib/analysis";
 import { useAuth } from "@/hooks/useAuth";
 import { MOTIF_META } from "@/lib/motifs";
-import { playChessSound, usePreferences } from "@/lib/preferences";
+import { playChessSound, soundForMove, usePreferences } from "@/lib/preferences";
 import type {
   FsrsRatingChoice,
   Puzzle,
@@ -226,6 +226,10 @@ export default function PuzzleTrainer({
   const [showPlayedMove, setShowPlayedMove] = useState(false);
   const [isCompactLayout, setIsCompactLayout] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [missedBatchPuzzles, setMissedBatchPuzzles] = useState<Puzzle[]>([]);
+  const [blitzActive, setBlitzActive] = useState(false);
+  const [blitzSecondsLeft, setBlitzSecondsLeft] = useState(180);
+  const [blitzSolved, setBlitzSolved] = useState(0);
 
   const wrongResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const revealTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -333,6 +337,7 @@ export default function PuzzleTrainer({
         if (payload.openings) setOpeningsList(payload.openings);
         setCurrentIndex(0);
         setRatedIds(new Set());
+        setMissedBatchPuzzles([]);
         resetPuzzleUi();
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
@@ -383,6 +388,18 @@ export default function PuzzleTrainer({
     resetPuzzleUi();
   }, [resetPuzzleUi]);
 
+  useEffect(() => {
+    if (!blitzActive) return;
+    if (blitzSecondsLeft <= 0) return;
+    if (blitzSecondsLeft === 15) {
+      playChessSound("low-time", prefs.soundEnabled);
+    }
+    const t = window.setInterval(() => {
+      setBlitzSecondsLeft((s) => (s <= 1 ? 0 : s - 1));
+    }, 1000);
+    return () => window.clearInterval(t);
+  }, [blitzActive, blitzSecondsLeft, prefs.soundEnabled]);
+
   const handleSrsRating = useCallback(
     async (choice: FsrsRatingChoice) => {
       if (!currentPuzzle) return;
@@ -416,7 +433,9 @@ export default function PuzzleTrainer({
         // non-fatal
       }
 
-      if (!wasRevealed && mistakeCount === 0 && choice !== "again") {
+      const isCleanSolve = !wasRevealed && mistakeCount === 0 && choice !== "again";
+      if (isCleanSolve) {
+        if (blitzActive && blitzSecondsLeft > 0) setBlitzSolved((b) => b + 1);
         setCleanStreak((s) => {
           const next = s + 1;
           setBestStreak((b) => Math.max(b, next));
@@ -424,6 +443,9 @@ export default function PuzzleTrainer({
         });
       } else {
         setCleanStreak(0);
+        setMissedBatchPuzzles((prev) =>
+          prev.some((p) => p.id === currentPuzzle.id) ? prev : [...prev, currentPuzzle]
+        );
       }
 
       setRatedIds((prev) => new Set(prev).add(currentPuzzle.id));
@@ -437,6 +459,8 @@ export default function PuzzleTrainer({
       setCurrentIndex((prev) => prev + 1);
     },
     [
+      blitzActive,
+      blitzSecondsLeft,
       currentIndex,
       currentPuzzle,
       mistakeCount,
@@ -460,7 +484,7 @@ export default function PuzzleTrainer({
             promotion: moveUci.length > 4 ? (moveUci[4] as "q" | "r" | "b" | "n") : "q",
           });
           if (m) {
-            playChessSound(m.captured ? "capture" : chess.inCheck() ? "check" : "move", prefs.soundEnabled);
+            playChessSound(soundForMove(m, chess.inCheck()), prefs.soundEnabled);
             const actualUci = `${m.from}${m.to}${m.promotion ?? ""}`;
             const branchBase = playedMoves.slice(0, viewPly);
             const newPlayed = [...branchBase, actualUci];
@@ -708,7 +732,8 @@ export default function PuzzleTrainer({
   }
 
   // Session complete or empty filter state
-  if (currentIndex >= puzzles.length || puzzles.length === 0 || !currentPuzzle) {
+  if ((blitzActive && blitzSecondsLeft === 0) || currentIndex >= puzzles.length || puzzles.length === 0 || !currentPuzzle) {
+    const isBlitzEnded = blitzActive && blitzSecondsLeft === 0;
     const isComplete = puzzles.length > 0 && currentIndex >= puzzles.length;
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-5 p-8 text-center">
@@ -717,18 +742,37 @@ export default function PuzzleTrainer({
         </div>
         <div>
           <h2 className="text-lg font-extrabold text-[var(--text-primary)]">
-            {isComplete ? "Batch Complete!" : "No puzzles match these filters"}
+            {isBlitzEnded ? `3-Min Blitz Over — ${blitzSolved} clean solves` : isComplete ? "Batch Complete!" : "No puzzles match these filters"}
           </h2>
           <p className="mt-1 max-w-md text-xs text-[var(--text-muted)]">
-            {isComplete
-              ? `You completed ${puzzles.length} puzzles · Best clean streak this session: ${bestStreak}`
-              : "Adjust your mode or tactical filters below to load another training batch."}
+            {isBlitzEnded
+              ? `You solved ${blitzSolved} puzzle(s) cleanly within 3 minutes.`
+              : isComplete
+                ? `You completed ${puzzles.length} puzzles · Best clean streak this session: ${bestStreak}`
+                : "Adjust your mode or tactical filters below to load another training batch."}
           </p>
         </div>
 
         <div className="w-full max-w-md flex flex-col gap-3">
           <TrainingModeSelector mode={trainingMode} onChange={setTrainingMode} compact={isCompactLayout} />
           <div className="flex flex-wrap justify-center gap-2">
+            {missedBatchPuzzles.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const toRetry = [...missedBatchPuzzles];
+                  setPuzzles(toRetry);
+                  setMissedBatchPuzzles([]);
+                  setCurrentIndex(0);
+                  setRatedIds(new Set());
+                  setBlitzActive(false);
+                  resetPuzzleUi();
+                }}
+                className="rounded-lg border border-[var(--orange)]/45 bg-[var(--orange-dim)] px-4 py-2 text-xs font-bold text-[var(--orange)] hover:bg-[var(--orange)]/25"
+              >
+                Retry Missed ({missedBatchPuzzles.length})
+              </button>
+            )}
             {(phaseFilter !== "all" ||
               colorFilter !== "all" ||
               motifFilter !== "all" ||
@@ -750,7 +794,10 @@ export default function PuzzleTrainer({
             )}
             <button
               type="button"
-              onClick={() => void fetchPuzzles(trainingMode)}
+              onClick={() => {
+                if (isBlitzEnded) setBlitzActive(false);
+                void fetchPuzzles(trainingMode);
+              }}
               className="rounded-lg bg-[var(--green)] px-5 py-2 text-xs font-extrabold text-[#111]"
             >
               Load Next Batch
@@ -819,6 +866,28 @@ export default function PuzzleTrainer({
               }`}
             >
               <Filter className="h-3.5 w-3.5" /> Filters
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (blitzActive) {
+                  setBlitzActive(false);
+                } else {
+                  setBlitzSecondsLeft(180);
+                  setBlitzSolved(0);
+                  setBlitzActive(true);
+                }
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-xs font-bold transition ${
+                blitzActive
+                  ? "border-[var(--orange)]/50 bg-[var(--orange-dim)] text-[var(--orange)]"
+                  : "border-[var(--border)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+              }`}
+              title="Toggle 3-minute timed drill"
+            >
+              {blitzActive
+                ? `${Math.floor(blitzSecondsLeft / 60)}:${String(blitzSecondsLeft % 60).padStart(2, "0")} · ${blitzSolved}`
+                : "3m Blitz"}
             </button>
             {cleanStreak > 0 && (
               <span className="inline-flex items-center gap-1 rounded-full border border-[var(--orange)]/35 bg-[var(--orange-dim)] px-2.5 py-0.5 text-[11px] font-bold text-[var(--orange)]">

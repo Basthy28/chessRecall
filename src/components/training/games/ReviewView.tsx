@@ -12,7 +12,7 @@ import { LIVE_ANALYSIS_DEPTH, useLiveAnalysis } from "@/hooks/useLiveAnalysis";
 import { useGameAnalysis } from "@/hooks/useGameAnalysis";
 import { lookupOpening, type OpeningInfo } from "@/lib/ecoBook";
 import { inferPlatformFromGameId } from "@/lib/linkedAccounts";
-import { playChessSound, usePreferences } from "@/lib/preferences";
+import { playChessSound, soundForMove, usePreferences } from "@/lib/preferences";
 import { classifyReviewedMove, type PositionEvaluationSnapshot } from "@/lib/reviewReporter";
 import { getClientAuthHeaders } from "@/lib/supabase";
 import {
@@ -421,7 +421,16 @@ export default function ReviewView({
       let nextUci = curr.children[0].uci;
       const pref = preferredChildren[prev.join(",")];
       if (pref && curr.children.some((c) => c.uci === pref)) nextUci = pref;
-      playChessSound("move", prefs.soundEnabled);
+      const nextNode = curr.children.find((c) => c.uci === nextUci) ?? curr.children[0];
+      const san = nextNode?.san ?? "";
+      const sType = san.includes("+") || san.includes("#")
+        ? "check"
+        : san === "O-O" || san === "O-O-O"
+          ? "castle"
+          : san.includes("x")
+            ? "capture"
+            : "move";
+      playChessSound(sType, prefs.soundEnabled);
       return [...prev, nextUci];
     });
   }, [rootNode, preferredChildren, prefs.soundEnabled]);
@@ -497,10 +506,7 @@ export default function ReviewView({
                   })
                 : chess.move({ from: uciMove.slice(0, 2), to: uciMove.slice(2, 4) });
             if (!move) break;
-            playChessSound(
-              move.captured ? "capture" : chess.inCheck() ? "check" : "move",
-              prefs.soundEnabled
-            );
+            playChessSound(soundForMove(move, chess.inCheck()), prefs.soundEnabled);
             existingChild = {
               uci: uciMove,
               san: move.san,
@@ -943,6 +949,27 @@ export default function ReviewView({
                       </div>
                     ))}
                   </div>
+                  {gameAnalysis.stats.phaseAccuracy && (
+                    <div className="grid grid-cols-3 gap-1.5 text-center">
+                      {(["opening", "middlegame", "endgame"] as const).map((ph) => {
+                        const pa = gameAnalysis.stats!.phaseAccuracy![ph];
+                        return (
+                          <div
+                            key={ph}
+                            className="rounded-md border border-[var(--border-subtle)] bg-[#141310] px-2 py-1.5"
+                          >
+                            <div className="text-[9px] font-bold uppercase text-[var(--text-muted)]">
+                              {ph}
+                            </div>
+                            <div className="mt-0.5 text-[11px] font-bold tabular-nums text-[var(--text-secondary)]">
+                              {pa.white !== null ? `${pa.white.toFixed(0)}%` : "—"} /{" "}
+                              {pa.black !== null ? `${pa.black.toFixed(0)}%` : "—"}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                   <div className="grid grid-cols-[1fr_auto_auto] gap-x-3 gap-y-1 text-xs items-center">
                     {gameAnalysis.stats.breakdown.map(({ classification, white, black }) => (
                       <Fragment key={classification}>
@@ -983,7 +1010,7 @@ export default function ReviewView({
           </div>
 
           {/* Nav buttons */}
-          <div className="flex justify-center gap-1.5 border-t border-[var(--border-subtle)] bg-[#151411] p-2.5 shrink-0">
+          <div className="flex flex-wrap items-center justify-center gap-1.5 border-t border-[var(--border-subtle)] bg-[#151411] p-2.5 shrink-0">
             {[
               { icon: <NavFirst />, action: () => setActivePath([]), disabled: reviewIndex === 0 },
               { icon: <NavPrev />, action: goLeft, disabled: reviewIndex === 0 },
@@ -999,11 +1026,45 @@ export default function ReviewView({
                 type="button"
                 onClick={btn.action}
                 disabled={btn.disabled}
-                className="flex items-center justify-center rounded-md bg-[var(--bg-elevated)] px-4 py-2 text-white disabled:opacity-35 hover:bg-[var(--bg-hover)]"
+                className="flex items-center justify-center rounded-md bg-[var(--bg-elevated)] px-3.5 py-2 text-white disabled:opacity-35 hover:bg-[var(--bg-hover)]"
               >
                 {btn.icon}
               </button>
             ))}
+            {gameAnalysis.moves.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const isErr = (c: string) =>
+                      c === "inaccuracy" || c === "mistake" || c === "blunder" || c === "miss";
+                    const prev = [...gameAnalysis.moves]
+                      .reverse()
+                      .find((m) => m.ply < reviewIndex && isErr(m.classification));
+                    if (prev) seekToPosition(prev.ply);
+                  }}
+                  className="rounded-md border border-[var(--border)] bg-[#191815] px-2.5 py-2 text-[11px] font-semibold text-[var(--orange)] hover:bg-[var(--bg-hover)]"
+                  title="Jump to previous mistake/blunder"
+                >
+                  ← Err
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const isErr = (c: string) =>
+                      c === "inaccuracy" || c === "mistake" || c === "blunder" || c === "miss";
+                    const next = gameAnalysis.moves.find(
+                      (m) => m.ply > reviewIndex && isErr(m.classification)
+                    );
+                    if (next) seekToPosition(next.ply);
+                  }}
+                  className="rounded-md border border-[var(--border)] bg-[#191815] px-2.5 py-2 text-[11px] font-semibold text-[var(--orange)] hover:bg-[var(--bg-hover)]"
+                  title="Jump to next mistake/blunder"
+                >
+                  Err →
+                </button>
+              </>
+            )}
           </div>
         </aside>
       </div>
