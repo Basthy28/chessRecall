@@ -14,6 +14,7 @@ import { lookupOpening, type OpeningInfo } from "@/lib/ecoBook";
 import { inferPlatformFromGameId } from "@/lib/linkedAccounts";
 import { playChessSound, soundForMove, usePreferences } from "@/lib/preferences";
 import { classifyReviewedMove, type PositionEvaluationSnapshot } from "@/lib/reviewReporter";
+import { findAdjacentReviewError, isReviewErrorClassification, viewerTurnForColor } from "@/lib/reviewHydration";
 import { getClientAuthHeaders } from "@/lib/supabase";
 import {
   ClassificationIcon,
@@ -326,6 +327,7 @@ export default function ReviewView({
           evalBefore: prevSnap?.score ?? 0,
           evalAfter: currSnap?.score ?? 0,
           moveNumber: Math.ceil(activePath.length / 2),
+          expectedColor: effectiveViewerColor ?? undefined,
         }),
       });
       if (res.ok) {
@@ -334,7 +336,7 @@ export default function ReviewView({
     } finally {
       setSavingPuzzle(false);
     }
-  }, [activeFen, activePath, lines, liveCurrentSnapshot, parentNode, review.game.id, snapshotByFen]);
+  }, [activeFen, activePath, effectiveViewerColor, lines, liveCurrentSnapshot, parentNode, review.game.id, snapshotByFen]);
 
   const boardBoxRef = useRef<HTMLDivElement | null>(null);
   const boardSlotRef = useRef<HTMLDivElement | null>(null);
@@ -414,18 +416,27 @@ export default function ReviewView({
     return () => ro.disconnect();
   }, []);
 
+  const viewerTurn = viewerTurnForColor(effectiveViewerColor);
+
+  const prevUserError = useMemo(
+    () => findAdjacentReviewError(gameAnalysis.moves, reviewIndex, -1, effectiveViewerColor),
+    [effectiveViewerColor, gameAnalysis.moves, reviewIndex]
+  );
+
+  const nextUserError = useMemo(
+    () => findAdjacentReviewError(gameAnalysis.moves, reviewIndex, 1, effectiveViewerColor),
+    [effectiveViewerColor, gameAnalysis.moves, reviewIndex]
+  );
+
   const jumpToError = useCallback(
     (dir: -1 | 1) => {
-      const isErr = (c: string) =>
-        c === "inaccuracy" || c === "mistake" || c === "blunder" || c === "miss";
-      const list = dir === -1 ? [...gameAnalysis.moves].reverse() : gameAnalysis.moves;
-      const target = list.find((m) => (dir === -1 ? m.ply < reviewIndex : m.ply > reviewIndex) && isErr(m.classification));
+      const target = dir === -1 ? prevUserError : nextUserError;
       if (target) {
         setTryFix(null);
         seekToPosition(target.ply);
       }
     },
-    [gameAnalysis.moves, reviewIndex, seekToPosition]
+    [nextUserError, prevUserError, seekToPosition]
   );
 
   const goLeft = useCallback(() => {
@@ -759,13 +770,19 @@ export default function ReviewView({
       ? snapshotByFen.get(parentNode?.fen ?? "")?.topMove ?? null
       : null;
 
+  const currentParentTurn: "w" | "b" | null = parentNode
+    ? parentNode.fen.split(" ")[1] === "b"
+      ? "b"
+      : "w"
+    : null;
+
+  const matchesViewerTurn = !viewerTurn || currentParentTurn === viewerTurn;
+
   const isReviewableError =
     isMainlinePath &&
+    matchesViewerTurn &&
     Boolean(currentErrorBestUci) &&
-    (liveClassification === "inaccuracy" ||
-      liveClassification === "mistake" ||
-      liveClassification === "blunder" ||
-      liveClassification === "miss");
+    isReviewErrorClassification(liveClassification ?? "");
 
   const startTryFix = useCallback(() => {
     if (!parentNode || !currentErrorBestUci || activePath.length === 0) return;
@@ -792,6 +809,7 @@ export default function ReviewView({
 
   const canSaveAsPuzzle =
     activePath.length > 0 &&
+    matchesViewerTurn &&
     Boolean(snapshotByFen.get(parentNode?.fen ?? "")?.topMove || lines[0]?.move);
 
   return (
@@ -1078,6 +1096,7 @@ export default function ReviewView({
                       moves={gameAnalysis.moves}
                       currentIndex={reviewIndex}
                       onSeek={seekToPosition}
+                      viewerTurn={viewerTurn}
                     />
                   )}
                   <div className="flex justify-between text-xs text-[var(--text-secondary)]">
@@ -1099,6 +1118,7 @@ export default function ReviewView({
                       moves={gameAnalysis.moves}
                       currentIndex={reviewIndex}
                       onSeek={seekToPosition}
+                      viewerTurn={viewerTurn}
                     />
                   </div>
                   <div className="grid grid-cols-2 gap-2">
@@ -1204,16 +1224,18 @@ export default function ReviewView({
                 <button
                   type="button"
                   onClick={() => jumpToError(-1)}
-                  className="rounded-md border border-[var(--border)] bg-[#191815] px-2.5 py-2 text-[11px] font-semibold text-[var(--orange)] hover:bg-[var(--bg-hover)]"
-                  title="Previous mistake/blunder ([ or P)"
+                  disabled={!prevUserError}
+                  className="rounded-md border border-[var(--border)] bg-[#191815] px-2.5 py-2 text-[11px] font-semibold text-[var(--orange)] disabled:opacity-35 hover:bg-[var(--bg-hover)]"
+                  title={prevUserError ? "Previous mistake ([ or P)" : "No earlier mistake for your side"}
                 >
                   ← Err
                 </button>
                 <button
                   type="button"
                   onClick={() => jumpToError(1)}
-                  className="rounded-md border border-[var(--border)] bg-[#191815] px-2.5 py-2 text-[11px] font-semibold text-[var(--orange)] hover:bg-[var(--bg-hover)]"
-                  title="Next mistake/blunder (] or N)"
+                  disabled={!nextUserError}
+                  className="rounded-md border border-[var(--border)] bg-[#191815] px-2.5 py-2 text-[11px] font-semibold text-[var(--orange)] disabled:opacity-35 hover:bg-[var(--bg-hover)]"
+                  title={nextUserError ? "Next mistake (] or N)" : "No later mistake for your side"}
                 >
                   Err →
                 </button>

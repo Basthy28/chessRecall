@@ -100,6 +100,8 @@ export async function POST(request: Request): Promise<Response> {
 
   const raw = body as Record<string, unknown>;
   const gameId = typeof raw.gameId === "string" ? raw.gameId : "";
+  const expectedColor =
+    raw.expectedColor === "white" || raw.expectedColor === "black" ? raw.expectedColor : null;
   const fen = typeof raw.fen === "string" ? raw.fen.trim() : "";
   const blunderMove = typeof raw.blunderMove === "string" ? raw.blunderMove.trim() : "";
   const solutionMove = typeof raw.solutionMove === "string" ? raw.solutionMove.trim() : "";
@@ -119,6 +121,12 @@ export async function POST(request: Request): Promise<Response> {
   try {
     const chess = new Chess(fen);
     const playerColor: "white" | "black" = chess.turn() === "w" ? "white" : "black";
+    if (expectedColor && playerColor !== expectedColor) {
+      return Response.json(
+        { error: "Cannot save an opponent move as a personal puzzle" },
+        { status: 400 }
+      );
+    }
     const mv = chess.move({
       from: solutionMove.slice(0, 2),
       to: solutionMove.slice(2, 4),

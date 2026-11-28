@@ -785,6 +785,53 @@ export async function getGameByIdForUser(gameId: string, userId: string): Promis
   return mapGame(rows[0] as Record<string, unknown>, true);
 }
 
+const ownerHandlesCache = new Map<string, { handles: Set<string>; expiresAt: number }>();
+
+export async function inferPlayerColorForUser(
+  userId: string,
+  whiteUsername: string,
+  blackUsername: string,
+  viewerUsernames: string[]
+): Promise<"white" | "black" | null> {
+  const w = whiteUsername.trim().toLowerCase();
+  const b = blackUsername.trim().toLowerCase();
+  const normalized = viewerUsernames.map((v) => v.trim().toLowerCase()).filter(Boolean);
+  if (normalized.includes(w)) return "white";
+  if (normalized.includes(b)) return "black";
+
+  const now = Date.now();
+  let cached = ownerHandlesCache.get(userId);
+  if (!cached || cached.expiresAt <= now) {
+    await ensureSchema();
+    const pool = getPool();
+    const { rows } = await pool.query(
+      `SELECT lower(name) AS handle, count(*)::int AS cnt
+       FROM (
+         SELECT white_username AS name FROM games WHERE user_id = $1
+         UNION ALL
+         SELECT black_username AS name FROM games WHERE user_id = $1
+       ) t
+       GROUP BY 1
+       HAVING count(*) >= 3
+       ORDER BY cnt DESC
+       LIMIT 6`,
+      [userId]
+    );
+    if (ownerHandlesCache.size > 500) ownerHandlesCache.clear();
+    cached = {
+      handles: new Set(rows.map((r) => String(r.handle))),
+      expiresAt: now + 5 * 60 * 1000,
+    };
+    ownerHandlesCache.set(userId, cached);
+  }
+
+  const wHit = cached.handles.has(w);
+  const bHit = cached.handles.has(b);
+  if (wHit && !bHit) return "white";
+  if (bHit && !wHit) return "black";
+  return null;
+}
+
 export async function insertPuzzle(row: Omit<Puzzle, "id" | "created_at">): Promise<Puzzle> {
   await ensureSchema();
   const pool = getPool();

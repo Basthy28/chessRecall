@@ -1,4 +1,4 @@
-import { listAnalyzableGames, updateGameStatusByIds } from "@/lib/localDb";
+import { inferPlayerColorForUser, listAnalyzableGames, updateGameStatusByIds } from "@/lib/localDb";
 import { getUserFromRequest } from "@/lib/supabase";
 import { enqueueGameAnalysis, isRedisQueueAvailable, reserveForcedRequeueSlot } from "@/lib/queue";
 import type { AnalyzeGameJobData } from "@/types";
@@ -14,17 +14,7 @@ function normalizeUsername(value: unknown): string {
   return typeof value === "string" ? value.trim().toLowerCase() : "";
 }
 
-function inferPlayerColor(
-  white: string,
-  black: string,
-  viewerUsernames: string[]
-): "white" | "black" {
-  const normalizedWhite = white.toLowerCase();
-  const normalizedBlack = black.toLowerCase();
-  if (viewerUsernames.some((name) => name === normalizedWhite)) return "white";
-  if (viewerUsernames.some((name) => name === normalizedBlack)) return "black";
-  return "white";
-}
+/* color resolution delegated to inferPlayerColorForUser */
 
 async function enqueueWithTimeout(
   jobData: AnalyzeGameJobData,
@@ -140,11 +130,13 @@ export async function POST(request: Request): Promise<Response> {
           }
         }
 
-        const playerColor: "white" | "black" = inferPlayerColor(
+        const inferredColor = await inferPlayerColorForUser(
+          row.user_id,
           row.white_username,
           row.black_username,
           normalizedViewerUsernames
         );
+        const playerColor: "white" | "black" = inferredColor ?? "white";
 
         const jobData: AnalyzeGameJobData = {
           gameId: row.id,

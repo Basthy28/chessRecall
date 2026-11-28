@@ -1,5 +1,5 @@
 import { Chess } from "chess.js";
-import { getGameByIdForUser } from "@/lib/localDb";
+import { getGameByIdForUser, inferPlayerColorForUser } from "@/lib/localDb";
 import { getUserFromRequest } from "@/lib/supabase";
 import { decodePgn } from "@/lib/pgnCodec";
 import { detectOpeningFromPositions } from "@/lib/ecoBook";
@@ -90,13 +90,12 @@ export async function POST(request: Request): Promise<Response> {
     });
   }
 
-  const whiteName = data.white_username.toLowerCase();
-  const blackName = data.black_username.toLowerCase();
-  const playerColor = viewerUsernames.some((name) => name === whiteName)
-    ? "white"
-    : viewerUsernames.some((name) => name === blackName)
-      ? "black"
-      : null;
+  const playerColor = await inferPlayerColorForUser(
+    sessionUser.id,
+    data.white_username,
+    data.black_username,
+    viewerUsernames
+  );
 
   const detectedOpening =
     data.opening_eco && data.opening_name

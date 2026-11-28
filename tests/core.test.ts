@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { computeNextFsrsState, previewFsrsIntervals } from "../src/lib/fsrs";
 import { detectPuzzleMotifs } from "../src/lib/motifs";
 import { MAX_PGN_CHARS, flattenPgnTree, parsePgnTree } from "../src/lib/pgnParser";
-import { computePhaseAccuracy, hydrateSnapshotsFromAnnotations } from "../src/lib/reviewHydration";
+import { computePhaseAccuracy, findAdjacentReviewError, hydrateSnapshotsFromAnnotations } from "../src/lib/reviewHydration";
 import {
   buildRepertoireLineDrillsFromNodes,
   classifyTimeControl,
@@ -232,5 +232,27 @@ describe("repertoireDrills, time controls, and habit detection", () => {
     assert.equal(formatEvalDropLabel(1200, true), "Mate");
     assert.equal(formatEvalDropLabel(99990, false), "Mate");
     assert.equal(formatEvalDropLabel(345, false), "-3.45p");
+  });
+
+  it("filters review error navigation strictly to the viewer's own color when known", () => {
+    const sampleMoves = [
+      { ply: 23, turn: "w" as const, classification: "blunder" },
+      { ply: 24, turn: "b" as const, classification: "mistake" },
+      { ply: 31, turn: "w" as const, classification: "mistake" },
+      { ply: 34, turn: "b" as const, classification: "blunder" },
+    ];
+    assert.equal(findAdjacentReviewError(sampleMoves, 0, 1, "black")?.ply, 24);
+    assert.equal(findAdjacentReviewError(sampleMoves, 24, 1, "black")?.ply, 34);
+    assert.equal(findAdjacentReviewError(sampleMoves, 34, 1, "black"), null);
+    assert.equal(findAdjacentReviewError(sampleMoves, 24, -1, "black"), null);
+    assert.equal(findAdjacentReviewError(sampleMoves, 0, 1, "white")?.ply, 23);
+    assert.equal(findAdjacentReviewError(sampleMoves, 0, 1, null)?.ply, 23);
+  });
+
+  it("assigns isUserMove using the FEN side-to-move for Black-to-move custom PGNs", () => {
+    const blackFirst = parsePgnTree('[FEN "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"]\n1... e5 2. Nf3 *');
+    const flatBlack = flattenPgnTree(blackFirst[0].root, "black");
+    assert.equal(flatBlack[0].isUserMove, true);
+    assert.equal(flatBlack[1].isUserMove, false);
   });
 });

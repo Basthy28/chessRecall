@@ -7,6 +7,38 @@ function countNonKingNonPawnPieces(fen: string): number {
   return boardPart.replace(/[^a-zA-Z]/g, "").replace(/[kKpP]/g, "").length;
 }
 
+export function viewerTurnForColor(
+  viewerColor?: "white" | "black" | null
+): "w" | "b" | null {
+  if (viewerColor === "white") return "w";
+  if (viewerColor === "black") return "b";
+  return null;
+}
+
+export function isReviewErrorClassification(cls: string): boolean {
+  return cls === "inaccuracy" || cls === "mistake" || cls === "blunder" || cls === "miss";
+}
+
+export function findAdjacentReviewError<
+  T extends { ply: number; turn: "w" | "b"; classification: string }
+>(
+  moves: T[],
+  currentPly: number,
+  dir: -1 | 1,
+  viewerColor?: "white" | "black" | null
+): T | null {
+  const turn = viewerTurnForColor(viewerColor);
+  const ordered = dir === -1 ? [...moves].reverse() : moves;
+  return (
+    ordered.find(
+      (m) =>
+        (dir === -1 ? m.ply < currentPly : m.ply > currentPly) &&
+        isReviewErrorClassification(m.classification) &&
+        (!turn || m.turn === turn)
+    ) ?? null
+  );
+}
+
 export function computePhaseAccuracy(
   analyses: MoveAnalysis[],
   positions?: string[]

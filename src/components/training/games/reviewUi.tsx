@@ -196,11 +196,13 @@ export function EvalGraph({
   moves,
   currentIndex,
   onSeek,
+  viewerTurn,
 }: {
   positionEvals: (number | null)[];
-  moves: Array<{ classification: string; ply: number; san?: string }>;
+  moves: Array<{ classification: string; ply: number; san?: string; turn?: "w" | "b" }>;
   currentIndex: number;
   onSeek: (index: number) => void;
+  viewerTurn?: "w" | "b" | null;
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const W = 400;
@@ -223,7 +225,7 @@ export function EvalGraph({
   const blackPolyPts = `0,${H} ${pts} ${W},${H}`;
   const cursorPct = (currentIndex / (n - 1)) * 100;
   const dotClasses = new Set(["brilliant", "great", "blunder", "mistake", "inaccuracy", "miss"]);
-  const moveByPly = new Map<number, { classification: string; san?: string }>();
+  const moveByPly = new Map<number, { classification: string; san?: string; turn?: "w" | "b" }>();
   for (const move of moves) {
     moveByPly.set(move.ply, move);
   }
@@ -256,6 +258,7 @@ export function EvalGraph({
 
       {Array.from(moveByPly.entries()).map(([posIdx, m]) => {
         if (posIdx >= n || !dotClasses.has(m.classification)) return null;
+        const isViewerMove = !viewerTurn || !m.turn || m.turn === viewerTurn;
         const leftPct = (posIdx / (n - 1)) * 100;
         const topPct = (ys[posIdx] / H) * 100;
         return (
@@ -266,13 +269,17 @@ export function EvalGraph({
               e.stopPropagation();
               onSeek(posIdx);
             }}
-            title={`${Math.ceil(posIdx / 2)}.${m.san ?? ""} (${m.classification})`}
+            title={`${Math.ceil(posIdx / 2)}.${m.san ?? ""} (${m.classification})${isViewerMove ? "" : " · Opponent"}`}
             style={{
               left: `${leftPct}%`,
               top: `${topPct}%`,
               backgroundColor: CLASSIFICATION_COLOR[m.classification] ?? "#888",
             }}
-            className="absolute h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-[#1a1816] hover:scale-150 transition-transform"
+            className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-full border border-[#1a1816] transition-transform ${
+              isViewerMove
+                ? "h-2.5 w-2.5 hover:scale-150"
+                : "h-1.5 w-1.5 opacity-40 hover:scale-125"
+            }`}
           />
         );
       })}

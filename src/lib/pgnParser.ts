@@ -289,7 +289,7 @@ export function flattenPgnTree(
 
   function walk(node: ParsedPgnNode) {
     for (const child of node.children) {
-      const turnColor = child.ply % 2 === 1 ? "white" : "black";
+      const turnColor = child.parentFen.split(" ")[1] === "b" ? "black" : "white";
       out.push({
         fen: child.fen,
         parentFen: child.parentFen,
