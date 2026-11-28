@@ -297,6 +297,14 @@ export default function ReviewView({
 
   const [savedPuzzlePlies, setSavedPuzzlePlies] = useState<Set<number>>(new Set());
   const [savingPuzzle, setSavingPuzzle] = useState(false);
+  const [tryFix, setTryFix] = useState<{
+    mistakePly: number;
+    prePath: string[];
+    bestUci: string;
+    bestSan: string;
+    status: "trying" | "solved" | "wrong";
+    triedSan?: string;
+  } | null>(null);
 
   const handleSaveAsPuzzle = useCallback(async () => {
     if (!parentNode || activePath.length === 0) return;
@@ -339,6 +347,7 @@ export default function ReviewView({
   } | null>(null);
 
   const engineShapes = useMemo((): DrawShape[] => {
+    if (tryFix && tryFix.status === "trying") return [];
     if (sidebarTab === "engine" && lines.length > 0 && depth >= 4) {
       return lines.slice(0, 2).map((line, i) => ({
         orig: line.move.slice(0, 2) as Key,
@@ -357,7 +366,7 @@ export default function ReviewView({
       ];
     }
     return [];
-  }, [activeFen, depth, lines, parentNode, sidebarTab, snapshotByFen]);
+  }, [activeFen, depth, lines, parentNode, sidebarTab, snapshotByFen, tryFix]);
 
   const isCompact = windowWidth < 1100;
   const boardSize = useMemo(() => {
@@ -405,7 +414,22 @@ export default function ReviewView({
     return () => ro.disconnect();
   }, []);
 
+  const jumpToError = useCallback(
+    (dir: -1 | 1) => {
+      const isErr = (c: string) =>
+        c === "inaccuracy" || c === "mistake" || c === "blunder" || c === "miss";
+      const list = dir === -1 ? [...gameAnalysis.moves].reverse() : gameAnalysis.moves;
+      const target = list.find((m) => (dir === -1 ? m.ply < reviewIndex : m.ply > reviewIndex) && isErr(m.classification));
+      if (target) {
+        setTryFix(null);
+        seekToPosition(target.ply);
+      }
+    },
+    [gameAnalysis.moves, reviewIndex, seekToPosition]
+  );
+
   const goLeft = useCallback(() => {
+    setTryFix(null);
     setActivePath((prev) => prev.slice(0, Math.max(0, prev.length - 1)));
   }, []);
 
@@ -437,10 +461,27 @@ export default function ReviewView({
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.altKey
+      ) {
+        return;
+      }
       if (e.key === "ArrowLeft") goLeft();
       if (e.key === "ArrowRight") goRight();
-      if (e.key === "Home") setActivePath([]);
+      if (e.key === "f" || e.key === "F") {
+        setOrientation((o) => (o === "white" ? "black" : "white"));
+      }
+      if (e.key === "[" || e.key === "p" || e.key === "P") jumpToError(-1);
+      if (e.key === "]" || e.key === "n" || e.key === "N") jumpToError(1);
+      if (e.key === "Home") {
+        setTryFix(null);
+        setActivePath([]);
+      }
       if (e.key === "End") {
         setActivePath((prev) => {
           const np = [...prev];
@@ -465,7 +506,7 @@ export default function ReviewView({
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [goLeft, goRight, rootNode, preferredChildren]);
+  }, [goLeft, goRight, jumpToError, rootNode, preferredChildren]);
 
   const activePathRef = useRef(activePath);
   useEffect(() => {
@@ -538,6 +579,45 @@ export default function ReviewView({
     [prefs.soundEnabled]
   );
 
+  const attemptTryFixMove = useCallback(
+    (uci: string) => {
+      if (!tryFix || tryFix.status === "solved") return false;
+      const prePathKey = tryFix.prePath.join(",");
+      const currentPathKey = activePathRef.current.join(",");
+      if (currentPathKey !== prePathKey) return false;
+
+      let currNode = rootNodeRef.current;
+      for (const step of activePathRef.current) {
+        const next = currNode.children.find((c) => c.uci === step);
+        if (!next) break;
+        currNode = next;
+      }
+      const chess = new Chess(currNode.fen);
+      let mv = null;
+      try {
+        mv =
+          uci.length > 4
+            ? chess.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci.slice(4, 5) })
+            : chess.move({ from: uci.slice(0, 2), to: uci.slice(2, 4) });
+      } catch {
+        mv = null;
+      }
+      if (!mv) return true;
+
+      const playedUci = `${mv.from}${mv.to}${mv.promotion ?? ""}`;
+      if (playedUci === tryFix.bestUci) {
+        setTryFix({ ...tryFix, status: "solved", triedSan: mv.san });
+        applyBranchSequence([playedUci]);
+        window.setTimeout(() => playChessSound("correct", prefs.soundEnabled), 70);
+      } else {
+        setTryFix({ ...tryFix, status: "wrong", triedSan: mv.san });
+        playChessSound("wrong", prefs.soundEnabled);
+      }
+      return true;
+    },
+    [applyBranchSequence, prefs.soundEnabled, tryFix]
+  );
+
   const handleBoardMove = useCallback(
     (orig: Key, dest: Key) => {
       try {
@@ -557,9 +637,11 @@ export default function ReviewView({
           return;
         }
       } catch {}
-      applyBranchSequence([`${orig}${dest}`]);
+      const candidateUci = `${orig}${dest}`;
+      if (attemptTryFixMove(candidateUci)) return;
+      applyBranchSequence([candidateUci]);
     },
-    [applyBranchSequence]
+    [applyBranchSequence, attemptTryFixMove]
   );
 
   const isInVariation = useMemo(() => {
@@ -672,6 +754,42 @@ export default function ReviewView({
     return map;
   }, [gameAnalysis.moves, review.moves]);
 
+  const currentErrorBestUci =
+    activePath.length > 0
+      ? snapshotByFen.get(parentNode?.fen ?? "")?.topMove ?? null
+      : null;
+
+  const isReviewableError =
+    isMainlinePath &&
+    Boolean(currentErrorBestUci) &&
+    (liveClassification === "inaccuracy" ||
+      liveClassification === "mistake" ||
+      liveClassification === "blunder" ||
+      liveClassification === "miss");
+
+  const startTryFix = useCallback(() => {
+    if (!parentNode || !currentErrorBestUci || activePath.length === 0) return;
+    let bestSan = currentErrorBestUci;
+    try {
+      const c = new Chess(parentNode.fen);
+      const mv = c.move({
+        from: currentErrorBestUci.slice(0, 2),
+        to: currentErrorBestUci.slice(2, 4),
+        promotion: currentErrorBestUci.length > 4 ? currentErrorBestUci[4] : undefined,
+      });
+      if (mv) bestSan = mv.san;
+    } catch {}
+    const prePath = activePath.slice(0, -1);
+    setTryFix({
+      mistakePly: activePath.length,
+      prePath,
+      bestUci: currentErrorBestUci,
+      bestSan,
+      status: "trying",
+    });
+    setActivePath(prePath);
+  }, [activePath, currentErrorBestUci, parentNode]);
+
   const canSaveAsPuzzle =
     activePath.length > 0 &&
     Boolean(snapshotByFen.get(parentNode?.fen ?? "")?.topMove || lines[0]?.move);
@@ -728,6 +846,16 @@ export default function ReviewView({
             <span className="hidden md:inline-block max-w-[260px] truncate rounded-full border border-[var(--accent)]/30 bg-[var(--accent-dim)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--accent)]">
               {currentOpening.eco} · {currentOpening.name}
             </span>
+          )}
+          {isReviewableError && !tryFix && (
+            <button
+              type="button"
+              onClick={startTryFix}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--orange)]/40 bg-[var(--orange-dim)] px-2.5 py-1 text-[11px] font-bold text-[var(--orange)] hover:brightness-110"
+              title="Step back and find the better move yourself"
+            >
+              Try to Fix
+            </button>
           )}
           {canSaveAsPuzzle && (
             <button
@@ -790,8 +918,9 @@ export default function ReviewView({
                           key={p}
                           type="button"
                           onClick={() => {
-                            applyBranchSequence([`${promotionPending.orig}${promotionPending.dest}${p}`]);
+                            const uci = `${promotionPending.orig}${promotionPending.dest}${p}`;
                             setPromotionPending(null);
+                            if (!attemptTryFixMove(uci)) applyBranchSequence([uci]);
                           }}
                           className="h-12 w-12 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] text-2xl font-bold uppercase"
                         >
@@ -822,6 +951,45 @@ export default function ReviewView({
           style={{ height: isCompact ? "auto" : boardHeight ? `${boardHeight}px` : "100%" }}
           className="w-full lg:w-[390px] shrink-0 self-center flex flex-col border-t lg:border-t-0 lg:border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden"
         >
+          {tryFix && (
+            <div
+              className={`border-b px-3 py-2 text-xs flex items-center justify-between gap-2 shrink-0 ${
+                tryFix.status === "solved"
+                  ? "border-[var(--green)]/40 bg-[var(--green-dim)] text-[var(--green)]"
+                  : tryFix.status === "wrong"
+                    ? "border-[var(--red)]/40 bg-[var(--red-dim)] text-[var(--red)]"
+                    : "border-[var(--orange)]/40 bg-[var(--orange-dim)] text-[var(--orange)]"
+              }`}
+            >
+              <span className="font-semibold">
+                {tryFix.status === "trying" && `Find the best move instead of move ${Math.ceil(tryFix.mistakePly / 2)}`}
+                {tryFix.status === "wrong" && `${tryFix.triedSan ?? "That move"} isn't best — try again`}
+                {tryFix.status === "solved" && `Solved! ${tryFix.bestSan} was the best fix.`}
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {tryFix.status !== "solved" && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTryFix({ ...tryFix, status: "solved" });
+                      applyBranchSequence([tryFix.bestUci]);
+                    }}
+                    className="rounded border border-current/35 px-2 py-0.5 text-[10px] font-bold"
+                  >
+                    Reveal
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setTryFix(null)}
+                  className="rounded border border-current/35 px-2 py-0.5 text-[10px] font-bold"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* 3 Sidebar Tabs */}
           <div className="grid grid-cols-3 border-b border-[var(--border-subtle)] bg-[#151411] shrink-0">
             {(["engine", "report", "explorer"] as const).map((tab) => (
@@ -1035,31 +1203,17 @@ export default function ReviewView({
               <>
                 <button
                   type="button"
-                  onClick={() => {
-                    const isErr = (c: string) =>
-                      c === "inaccuracy" || c === "mistake" || c === "blunder" || c === "miss";
-                    const prev = [...gameAnalysis.moves]
-                      .reverse()
-                      .find((m) => m.ply < reviewIndex && isErr(m.classification));
-                    if (prev) seekToPosition(prev.ply);
-                  }}
+                  onClick={() => jumpToError(-1)}
                   className="rounded-md border border-[var(--border)] bg-[#191815] px-2.5 py-2 text-[11px] font-semibold text-[var(--orange)] hover:bg-[var(--bg-hover)]"
-                  title="Jump to previous mistake/blunder"
+                  title="Previous mistake/blunder ([ or P)"
                 >
                   ← Err
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    const isErr = (c: string) =>
-                      c === "inaccuracy" || c === "mistake" || c === "blunder" || c === "miss";
-                    const next = gameAnalysis.moves.find(
-                      (m) => m.ply > reviewIndex && isErr(m.classification)
-                    );
-                    if (next) seekToPosition(next.ply);
-                  }}
+                  onClick={() => jumpToError(1)}
                   className="rounded-md border border-[var(--border)] bg-[#191815] px-2.5 py-2 text-[11px] font-semibold text-[var(--orange)] hover:bg-[var(--bg-hover)]"
-                  title="Jump to next mistake/blunder"
+                  title="Next mistake/blunder (] or N)"
                 >
                   Err →
                 </button>

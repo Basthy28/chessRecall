@@ -198,10 +198,11 @@ export function EvalGraph({
   onSeek,
 }: {
   positionEvals: (number | null)[];
-  moves: Array<{ classification: string; ply: number }>;
+  moves: Array<{ classification: string; ply: number; san?: string }>;
   currentIndex: number;
   onSeek: (index: number) => void;
 }) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const W = 400;
   const H = 72;
   const midY = H / 2;
@@ -220,32 +221,83 @@ export function EvalGraph({
   const pts = ys.map((y, i) => `${xs[i].toFixed(1)},${y.toFixed(1)}`).join(" ");
   const whitePolyPts = `0,0 ${pts} ${W},0`;
   const blackPolyPts = `0,${H} ${pts} ${W},${H}`;
-  const cursorX = (currentIndex / (n - 1)) * W;
-  const dotClasses = new Set(["brilliant", "great", "blunder", "mistake", "inaccuracy"]);
-  const dotsByPos = new Map<number, string>();
+  const cursorPct = (currentIndex / (n - 1)) * 100;
+  const dotClasses = new Set(["brilliant", "great", "blunder", "mistake", "inaccuracy", "miss"]);
+  const moveByPly = new Map<number, { classification: string; san?: string }>();
   for (const move of moves) {
-    if (dotClasses.has(move.classification)) dotsByPos.set(move.ply, move.classification);
+    moveByPly.set(move.ply, move);
   }
 
-  function handleClick(e: React.MouseEvent<SVGSVGElement>) {
+  function idxFromEvent(e: React.MouseEvent<HTMLDivElement>) {
     const rect = e.currentTarget.getBoundingClientRect();
-    const relX = (e.clientX - rect.left) / rect.width;
-    const idx = Math.round(relX * (n - 1));
-    onSeek(Math.max(0, Math.min(n - 1, idx)));
+    const relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    return Math.max(0, Math.min(n - 1, Math.round(relX * (n - 1))));
   }
+
+  const hoverMove = hoverIdx !== null ? moveByPly.get(hoverIdx) : undefined;
+  const hoverEval = hoverIdx !== null ? positionEvals[hoverIdx] : null;
+  const hoverLeftPct = hoverIdx !== null ? (hoverIdx / (n - 1)) * 100 : 0;
 
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} width="100%" height={H} onClick={handleClick} style={{ cursor: "crosshair", display: "block", userSelect: "none" }} preserveAspectRatio="none">
-      <rect x="0" y="0" width={W} height={H} fill="#1a1816" />
-      <polygon points={whitePolyPts} fill="rgba(220,200,170,0.14)" />
-      <polygon points={blackPolyPts} fill="rgba(0,0,0,0.3)" />
-      <line x1="0" y1={midY} x2={W} y2={midY} stroke="#444" strokeWidth="0.6" />
-      <polyline points={pts} fill="none" stroke="#777" strokeWidth="1.2" strokeLinejoin="round" />
-      {Array.from(dotsByPos.entries()).map(([posIdx, cls]) => {
-        if (posIdx >= n) return null;
-        return <circle key={posIdx} cx={xs[posIdx].toFixed(1)} cy={ys[posIdx].toFixed(1)} r="3.5" fill={CLASSIFICATION_COLOR[cls] ?? "#888"} stroke="#1a1816" strokeWidth="1" />;
+    <div
+      className="relative w-full select-none"
+      style={{ height: H, cursor: "crosshair" }}
+      onClick={(e) => onSeek(idxFromEvent(e))}
+      onMouseMove={(e) => setHoverIdx(idxFromEvent(e))}
+      onMouseLeave={() => setHoverIdx(null)}
+    >
+      <svg viewBox={`0 0 ${W} ${H}`} width="100%" height={H} style={{ display: "block" }} preserveAspectRatio="none">
+        <rect x="0" y="0" width={W} height={H} fill="#1a1816" />
+        <polygon points={whitePolyPts} fill="rgba(220,200,170,0.14)" />
+        <polygon points={blackPolyPts} fill="rgba(0,0,0,0.3)" />
+        <line x1="0" y1={midY} x2={W} y2={midY} stroke="#444" strokeWidth="0.8" vectorEffect="nonScalingStroke" />
+        <polyline points={pts} fill="none" stroke="#888" strokeWidth="1.4" strokeLinejoin="round" vectorEffect="nonScalingStroke" />
+      </svg>
+
+      {Array.from(moveByPly.entries()).map(([posIdx, m]) => {
+        if (posIdx >= n || !dotClasses.has(m.classification)) return null;
+        const leftPct = (posIdx / (n - 1)) * 100;
+        const topPct = (ys[posIdx] / H) * 100;
+        return (
+          <button
+            key={posIdx}
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onSeek(posIdx);
+            }}
+            title={`${Math.ceil(posIdx / 2)}.${m.san ?? ""} (${m.classification})`}
+            style={{
+              left: `${leftPct}%`,
+              top: `${topPct}%`,
+              backgroundColor: CLASSIFICATION_COLOR[m.classification] ?? "#888",
+            }}
+            className="absolute h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-[#1a1816] hover:scale-150 transition-transform"
+          />
+        );
       })}
-      <line x1={cursorX.toFixed(1)} y1="0" x2={cursorX.toFixed(1)} y2={H} stroke="rgba(255,255,255,0.55)" strokeWidth="1" strokeDasharray="3,2" />
-    </svg>
+
+      <div
+        className="pointer-events-none absolute top-0 bottom-0 w-px border-l border-dashed border-white/60"
+        style={{ left: `${cursorPct}%` }}
+      />
+
+      {hoverIdx !== null && (
+        <>
+          <div
+            className="pointer-events-none absolute top-0 bottom-0 w-px bg-white/30"
+            style={{ left: `${hoverLeftPct}%` }}
+          />
+          <div
+            className="pointer-events-none absolute top-1 z-10 -translate-x-1/2 rounded bg-[#111]/90 border border-[var(--border)] px-1.5 py-0.5 text-[10px] font-mono text-[var(--text-primary)] whitespace-nowrap"
+            style={{ left: `${Math.max(12, Math.min(88, hoverLeftPct))}%` }}
+          >
+            {hoverIdx === 0
+              ? "Start"
+              : `${Math.ceil(hoverIdx / 2)}${hoverIdx % 2 === 1 ? "." : "..."}${hoverMove?.san ?? ""} · ${hoverEval !== null && hoverEval !== undefined ? formatEval(hoverEval) : "—"}`}
+          </div>
+        </>
+      )}
+    </div>
   );
 }

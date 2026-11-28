@@ -183,7 +183,7 @@ export default function TrainingDashboard() {
   const shortHandle = userEmail ? userEmail.split("@")[0] : "Account";
 
   return (
-    <div className="flex min-h-screen w-full overflow-x-hidden flex-col bg-[var(--bg-base)] text-[var(--text-primary)]">
+    <div className="flex min-h-dvh w-full overflow-x-hidden flex-col bg-[var(--bg-base)] text-[var(--text-primary)]">
       {showAuthModal && (
         <AuthModal
           initialMode={authModalMode}
@@ -252,7 +252,7 @@ export default function TrainingDashboard() {
           )}
 
           {userId && showPrefs && (
-            <div className="absolute right-0 top-11 z-50 w-68 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] p-3.5 shadow-[var(--shadow-lg)] flex flex-col gap-3">
+            <div className="absolute right-0 top-11 z-50 w-80 max-w-[calc(100vw-1.5rem)] rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] p-3.5 shadow-[var(--shadow-lg)] flex flex-col gap-3">
               <div className="text-xs font-bold text-[var(--text-primary)]">Board &amp; Training Preferences</div>
               <div>
                 <div className="text-[10px] font-bold uppercase text-[var(--text-muted)]">Board Theme</div>
@@ -399,7 +399,7 @@ export default function TrainingDashboard() {
       )}
 
       {!authLoading && userId && (
-        <main className="flex flex-1 min-h-0 flex-col pb-14 md:pb-0">
+        <main className="flex flex-1 min-h-0 flex-col pb-[calc(3.75rem+env(safe-area-inset-bottom))] md:pb-0">
           {activeNav === "overview" && (
             <OverviewDashboard
               onNavigate={setActiveNav}
@@ -443,7 +443,7 @@ export default function TrainingDashboard() {
       )}
 
       {userId && (
-        <nav className="fixed bottom-0 inset-x-0 z-40 grid grid-cols-5 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur-md md:hidden">
+        <nav className="fixed bottom-0 inset-x-0 z-40 grid grid-cols-5 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-md md:hidden">
           {NAV_ITEMS.map(({ id, label, Icon }) => {
             const active = activeNav === id;
             return (

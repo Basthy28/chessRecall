@@ -93,7 +93,8 @@ export default function GamesPanel({
     failed: 0,
   });
   const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [hasLoaded, setHasLoaded] = useState(false);
   const [actionLoading, setActionLoading] = useState(false);
   const [message, setMessage] = useState("");
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -177,6 +178,7 @@ export default function GamesPanel({
         if (!options?.silent) setMessage("Network error while loading games.");
       } finally {
         if (!options?.silent) setLoading(false);
+        setHasLoaded(true);
       }
     },
     [buildFilterParams]
@@ -519,12 +521,16 @@ export default function GamesPanel({
       {/* Stats + Search */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap gap-3 text-[var(--text-muted)]">
-          <span>
-            Total: <b className="text-[var(--text-primary)]">{stats.total}</b>
-          </span>
-          <span>
-            Analyzed: <b className="text-[var(--green)]">{stats.analyzed}</b>
-          </span>
+          {!hasLoaded && loading ? (
+            <span>Loading games…</span>
+          ) : (
+            <>
+              <span>
+                Total: <b className="text-[var(--text-primary)]">{stats.total}</b>
+              </span>
+              <span>
+                Analyzed: <b className="text-[var(--green)]">{stats.analyzed}</b>
+              </span>
           {stats.pending > 0 && (
             <span>
               Pending: <b className="text-[var(--orange)]">{stats.pending}</b>
@@ -535,10 +541,12 @@ export default function GamesPanel({
               Processing: <b className="text-[var(--blue)]">{stats.processing}</b>
             </span>
           )}
-          {stats.failed > 0 && (
-            <span>
-              Failed: <b className="text-[var(--red)]">{stats.failed}</b>
-            </span>
+              {stats.failed > 0 && (
+                <span>
+                  Failed: <b className="text-[var(--red)]">{stats.failed}</b>
+                </span>
+              )}
+            </>
           )}
         </div>
         {message && <span className="text-xs font-semibold text-[var(--accent)]">{message}</span>}

@@ -19,6 +19,7 @@ import {
 import ChessBoard from "@/components/board/ChessBoard";
 import MoveTree, { type UnifiedNode } from "@/components/training/MoveTree";
 import OpeningExplorer from "@/components/chess/OpeningExplorer";
+import { formatEvalDropLabel } from "@/lib/repertoireDrills";
 import { useLiveAnalysis } from "@/hooks/useLiveAnalysis";
 import { getClientAuthHeaders } from "@/lib/supabase";
 import { getAllViewerUsernames, readLinkedAccounts } from "@/lib/linkedAccounts";
@@ -279,6 +280,8 @@ export default function RepertoireStudio({
   const [mistakeOpening, setMistakeOpening] = useState<string>("all");
   const [mistakeSort, setMistakeSort] = useState<"severity" | "recent">("severity");
   const [addedMistakeIds, setAddedMistakeIds] = useState<Set<string>>(new Set());
+  const [visibleMistakesCount, setVisibleMistakesCount] = useState(20);
+  const mistakeDetailRef = useRef<HTMLDivElement | null>(null);
 
   const lastTargetKeyRef = useRef<number | null>(null);
 
@@ -403,6 +406,7 @@ export default function RepertoireStudio({
           };
           const nextMistakes = json.mistakes ?? [];
           setMistakes(nextMistakes);
+          setVisibleMistakesCount(20);
           setSelectedMistakeId((prev) =>
             prev && nextMistakes.some((m) => m.puzzle_id === prev)
               ? prev
@@ -1711,8 +1715,8 @@ export default function RepertoireStudio({
         ) : (
           <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_390px] gap-4 items-start">
             {/* Mistake rows list */}
-            <div className="grid gap-2">
-              {mistakes.map((m) => {
+            <div className="grid grid-cols-1 gap-2 min-w-0 order-last xl:order-first">
+              {mistakes.slice(0, visibleMistakesCount).map((m) => {
                 const isSelected = selectedMistake?.puzzle_id === m.puzzle_id;
                 return (
                   <div
@@ -1720,20 +1724,25 @@ export default function RepertoireStudio({
                     onClick={() => {
                       setSelectedMistakeId(m.puzzle_id);
                       setMistakeBoardView("before");
+                      if (typeof window !== "undefined" && window.innerWidth < 1280) {
+                        window.requestAnimationFrame(() => {
+                          mistakeDetailRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                        });
+                      }
                     }}
-                    className={`cursor-pointer flex flex-wrap items-center justify-between gap-3 rounded-xl border p-3.5 transition ${
+                    className={`cursor-pointer min-w-0 w-full overflow-hidden flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 rounded-xl border p-3.5 transition ${
                       isSelected
                         ? "border-[var(--accent)] bg-[var(--accent-dim)]/30"
                         : "border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border)]"
                     }`}
                   >
                     <div className="flex flex-col gap-1 min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-2 text-xs min-w-0">
                         <span className="rounded bg-[var(--orange-dim)] px-2 py-0.5 text-[10px] font-bold uppercase text-[var(--orange)]">
                           Move {m.move_number} · {m.player_color}
                         </span>
                         <span className="rounded bg-[var(--red-dim)] px-2 py-0.5 font-mono text-[10px] font-bold text-[var(--red)]">
-                          -{(m.eval_drop / 100).toFixed(2)}p
+                          {formatEvalDropLabel(m.eval_drop, m.is_mate)}
                         </span>
                         {m.opening_name && (
                           <span className="font-bold text-[var(--text-primary)] truncate">
@@ -1753,7 +1762,7 @@ export default function RepertoireStudio({
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                    <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto shrink-0" onClick={(e) => e.stopPropagation()}>
                       {m.fix_pgn && (
                         <button
                           type="button"
@@ -1784,11 +1793,23 @@ export default function RepertoireStudio({
                   </div>
                 );
               })}
+              {mistakes.length > visibleMistakesCount && (
+                <button
+                  type="button"
+                  onClick={() => setVisibleMistakesCount((c) => c + 20)}
+                  className="mt-1 w-full rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] py-2.5 text-xs font-bold text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  Show 20 more ({mistakes.length - visibleMistakesCount} remaining)
+                </button>
+              )}
             </div>
 
             {/* Sticky Split-Screen Position Inspector */}
             {selectedMistake && (
-              <div className="xl:sticky xl:top-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 flex flex-col gap-3">
+              <div
+                ref={mistakeDetailRef}
+                className="order-first xl:order-last min-w-0 w-full xl:sticky xl:top-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 flex flex-col gap-3"
+              >
                 <div className="flex items-center justify-between gap-2 text-xs">
                   <span className="font-bold text-[var(--text-primary)] truncate">
                     {selectedMistake.opening_name ?? "Opening Position"} (Move {selectedMistake.move_number})
@@ -1833,7 +1854,7 @@ export default function RepertoireStudio({
                     <b className="font-mono text-[var(--green)]">{selectedMistake.solution_san}</b>
                   </span>
                   <span className="font-mono text-[var(--orange)]">
-                    -{(selectedMistake.eval_drop / 100).toFixed(2)}p
+                    {formatEvalDropLabel(selectedMistake.eval_drop, selectedMistake.is_mate)}
                   </span>
                 </div>
 

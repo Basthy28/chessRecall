@@ -1247,7 +1247,7 @@ export async function listOpeningMistakesForUser(
   const orderSql =
     options?.sort === "recent"
       ? "g.played_at DESC, LEAST(p.eval_drop, 1200) DESC"
-      : "LEAST(p.eval_drop, 1200) DESC, g.played_at DESC";
+      : "(CASE WHEN p.eval_drop >= 9000 THEN 1 ELSE 0 END) DESC, LEAST(p.eval_drop, 1200) DESC, g.played_at DESC";
 
   const summaryParams: Array<string | number> = [userId];
   const summaryFilters: string[] = [
@@ -1277,6 +1277,8 @@ export async function listOpeningMistakesForUser(
   const [rowsRes, summaryRes, colorTabsRes, topOpeningsRes] = await Promise.all([
     pool.query(
       `SELECT p.id AS puzzle_id, p.game_id, p.fen, p.blunder_move, p.solution_move, p.solution_san,
+              p.eval_drop::int AS raw_eval_drop,
+              p.motifs,
               LEAST(p.eval_drop, 1200)::int AS eval_drop,
               p.move_number, p.player_color,
               coalesce(p.opening_eco, g.opening_eco) AS opening_eco,
@@ -1396,6 +1398,9 @@ export async function listOpeningMistakesForUser(
       solution_move: String(r.solution_move),
       solution_san: solutionSan,
       eval_drop: Number(r.eval_drop ?? 0),
+      is_mate:
+        Number(r.raw_eval_drop ?? r.eval_drop ?? 0) >= 9000 ||
+        (Array.isArray(r.motifs) && r.motifs.includes("mate")),
       move_number: moveNumber,
       ply,
       player_color: playerColor,

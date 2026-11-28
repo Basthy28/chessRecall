@@ -289,6 +289,7 @@ export interface OpeningMistakeItem {
   solution_move: string;
   solution_san: string;
   eval_drop: number;
+  is_mate?: boolean;
   move_number: number;
   ply: number;
   player_color: "white" | "black";

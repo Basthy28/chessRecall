@@ -233,6 +233,73 @@ export default function OverviewDashboard({
         </div>
       </div>
 
+      {/* Today's 10-Min Plan */}
+      {s && (
+        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 flex flex-col gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+              Today&apos;s 10-Min Plan
+            </div>
+            <span className="text-[11px] text-[var(--text-muted)]">
+              Goal: {Math.max(0, prefs.dailyGoal - (s.reviewedToday ?? 0))} reviews remaining today
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+            <button
+              type="button"
+              onClick={() => onDrillPuzzles({ mode: s.puzzlesDue > 0 ? "review" : "mixed" })}
+              className="rounded-lg border border-[var(--border-subtle)] bg-[#141310] p-3 text-left hover:border-[var(--green)]/50 transition flex items-center justify-between gap-2"
+            >
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-[var(--text-primary)]">
+                  1. {s.puzzlesDue > 0 ? `Clear ${Math.min(10, s.puzzlesDue)} Due Puzzles` : "10-Puzzle Mixed Batch"}
+                </div>
+                <div className="mt-0.5 text-[11px] text-[var(--text-muted)] truncate">
+                  {s.puzzlesDue > 0 ? `${s.puzzlesDue} due now` : `${(s.puzzlesUnseen ?? 0).toLocaleString()} unseen`}
+                </div>
+              </div>
+              <span className="shrink-0 text-xs font-bold text-[var(--green)]">Start →</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                onOpenOpeningMistakes(
+                  weakestOpening ? { opening: weakestOpening.name } : { opening: "all" }
+                )
+              }
+              className="rounded-lg border border-[var(--border-subtle)] bg-[#141310] p-3 text-left hover:border-[var(--orange)]/50 transition flex items-center justify-between gap-2"
+            >
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-[var(--text-primary)]">
+                  2. {weakestOpening ? `Fix ${weakestOpening.name}` : "Inspect Opening Blunders"}
+                </div>
+                <div className="mt-0.5 text-[11px] text-[var(--text-muted)] truncate">
+                  {openingPhase ? `${openingPhase.puzzles} early-game errors found` : "Moves 1–15 audit"}
+                </div>
+              </div>
+              <span className="shrink-0 text-xs font-bold text-[var(--orange)]">Inspect →</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onNavigate("repertoire")}
+              className="rounded-lg border border-[var(--border-subtle)] bg-[#141310] p-3 text-left hover:border-[var(--accent)]/50 transition flex items-center justify-between gap-2"
+            >
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-[var(--text-primary)]">
+                  3. {repertoires.length > 0 ? `Drill Repertoire (${s.repertoireDue} due)` : "Build Repertoire from Games"}
+                </div>
+                <div className="mt-0.5 text-[11px] text-[var(--text-muted)] truncate">
+                  {repertoires.length > 0 ? "Full lines or sparring" : "1-click import from your games"}
+                </div>
+              </div>
+              <span className="shrink-0 text-xs font-bold text-[var(--accent)]">Open →</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* 4 KPI cards (sober, numeric) */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
         <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">

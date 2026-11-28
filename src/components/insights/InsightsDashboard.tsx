@@ -27,6 +27,7 @@ interface InsightsDashboardProps {
 const insightsCache = new Map<string, InsightsData>();
 
 function RatingTrendChart({ points }: { points: Array<{ date: string; rating: number; games: number }> }) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   if (points.length < 2) {
     return (
       <div className="text-xs text-[var(--text-muted)]">
@@ -44,31 +45,70 @@ function RatingTrendChart({ points }: { points: Array<{ date: string; rating: nu
   const w = 520;
   const h = 110;
   const coords = points.map((p, i) => {
-    const x = (i / Math.max(1, points.length - 1)) * w;
+    const xPct = (i / Math.max(1, points.length - 1)) * 100;
+    const x = (xPct / 100) * w;
     const y = h - 10 - ((p.rating - minR) / span) * (h - 22);
-    return { x, y, p };
+    const yPct = (y / h) * 100;
+    return { x, y, xPct, yPct, p };
   });
   const poly = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
   const area = `0,${h} ${poly} ${w},${h}`;
+  const hovered = hoverIdx !== null ? coords[hoverIdx] : null;
 
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
         <div className="flex items-baseline gap-2">
-          <span className="text-2xl font-extrabold tabular-nums text-[var(--text-primary)]">{latest}</span>
+          <span className="text-2xl font-extrabold tabular-nums text-[var(--text-primary)]">
+            {hovered ? hovered.p.rating : latest}
+          </span>
           <span className={`font-bold tabular-nums ${delta >= 0 ? "text-[var(--green)]" : "text-[var(--red)]"}`}>
             {delta >= 0 ? `+${delta}` : delta}
           </span>
-          <span className="text-[11px] text-[var(--text-muted)]">since {points[0].date}</span>
+          <span className="text-[11px] text-[var(--text-muted)]">
+            {hovered ? `${hovered.p.date} · ${hovered.p.games} games` : `since ${points[0].date}`}
+          </span>
         </div>
         <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
           Low {minR} · Peak {maxR}
         </span>
       </div>
-      <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-28 overflow-visible">
-        <polygon points={area} fill="var(--green)" opacity="0.14" />
-        <polyline fill="none" stroke="var(--green)" strokeWidth="2.5" strokeLinejoin="round" points={poly} />
-      </svg>
+      <div
+        className="relative w-full h-28 select-none"
+        onMouseMove={(e) => {
+          const rect = e.currentTarget.getBoundingClientRect();
+          const relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+          setHoverIdx(Math.round(relX * (coords.length - 1)));
+        }}
+        onMouseLeave={() => setHoverIdx(null)}
+      >
+        <svg viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" className="w-full h-full block overflow-visible">
+          <line x1="0" y1={h * 0.25} x2={w} y2={h * 0.25} stroke="rgba(255,255,255,0.06)" strokeWidth="1" vectorEffect="nonScalingStroke" />
+          <line x1="0" y1={h * 0.5} x2={w} y2={h * 0.5} stroke="rgba(255,255,255,0.06)" strokeWidth="1" vectorEffect="nonScalingStroke" />
+          <line x1="0" y1={h * 0.75} x2={w} y2={h * 0.75} stroke="rgba(255,255,255,0.06)" strokeWidth="1" vectorEffect="nonScalingStroke" />
+          <polygon points={area} fill="var(--green)" opacity="0.14" />
+          <polyline
+            fill="none"
+            stroke="var(--green)"
+            strokeWidth="2.2"
+            strokeLinejoin="round"
+            vectorEffect="nonScalingStroke"
+            points={poly}
+          />
+        </svg>
+        {hovered && (
+          <>
+            <div
+              className="pointer-events-none absolute top-0 bottom-0 w-px bg-[var(--text-muted)]/60"
+              style={{ left: `${hovered.xPct}%` }}
+            />
+            <div
+              className="pointer-events-none absolute h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-[var(--bg-surface)] bg-[var(--green)]"
+              style={{ left: `${hovered.xPct}%`, top: `${hovered.yPct}%` }}
+            />
+          </>
+        )}
+      </div>
     </div>
   );
 }
@@ -84,6 +124,7 @@ export default function InsightsDashboard({
   const [data, setData] = useState<InsightsData | null>(() => insightsCache.get(initialCacheKey) ?? null);
   const [loading, setLoading] = useState(() => !insightsCache.has(initialCacheKey));
   const [reloadTick, setReloadTick] = useState(0);
+  const [hoveredHeatCell, setHoveredHeatCell] = useState<{ iso: string; count: number } | null>(null);
 
   useEffect(() => {
     const onRefresh = () => setReloadTick((n) => n + 1);
@@ -288,13 +329,19 @@ export default function InsightsDashboard({
                 <div
                   key={cell.iso}
                   title={`${cell.iso}: ${count} review${count === 1 ? "" : "s"}`}
-                  className={`h-3.5 w-3.5 sm:h-4 sm:w-4 rounded-sm ${bg} border border-white/[0.04]`}
+                  onMouseEnter={() => setHoveredHeatCell({ iso: cell.iso, count })}
+                  onMouseLeave={() => setHoveredHeatCell(null)}
+                  className={`h-3.5 w-3.5 sm:h-4 sm:w-4 rounded-sm ${bg} border border-white/[0.04] transition hover:scale-110`}
                 />
               );
             })}
           </div>
           <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
-            <span>12 weeks ago</span>
+            <span>
+              {hoveredHeatCell
+                ? `${hoveredHeatCell.iso}: ${hoveredHeatCell.count} review${hoveredHeatCell.count === 1 ? "" : "s"}`
+                : "12 weeks ago"}
+            </span>
             <span>{data.summary.reviewedToday} reviews today</span>
           </div>
         </div>
@@ -461,13 +508,16 @@ export default function InsightsDashboard({
           <span className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
             Opening Breakdown (Top 15)
           </span>
-          <button
-            type="button"
-            onClick={() => onOpenOpeningMistakes({ opening: "all" })}
-            className="text-xs font-semibold text-[var(--accent)] hover:underline"
-          >
-            All Opening Mistakes →
-          </button>
+          <div className="flex items-center gap-3">
+            <span className="text-[10px] text-[var(--text-muted)] sm:hidden">Swipe table →</span>
+            <button
+              type="button"
+              onClick={() => onOpenOpeningMistakes({ opening: "all" })}
+              className="text-xs font-semibold text-[var(--accent)] hover:underline"
+            >
+              All Opening Mistakes →
+            </button>
+          </div>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">

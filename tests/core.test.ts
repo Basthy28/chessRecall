@@ -8,6 +8,7 @@ import {
   buildRepertoireLineDrillsFromNodes,
   classifyTimeControl,
   evaluateOpeningHabit,
+  formatEvalDropLabel,
 } from "../src/lib/repertoireDrills";
 import { soundForMove } from "../src/lib/preferences";
 import type { RepertoireNode, StoredMoveAnnotation } from "../src/types";
@@ -225,5 +226,11 @@ describe("repertoireDrills, time controls, and habit detection", () => {
     assert.equal(soundForMove({ san: "Nxf7+", captured: "p" }, true), "check");
     assert.equal(soundForMove({ san: "exd5", captured: "p" }, false), "capture");
     assert.equal(soundForMove({ san: "e4", flags: "b" }, false), "move");
+  });
+
+  it("formats mate drops distinctly from regular centipawn losses", () => {
+    assert.equal(formatEvalDropLabel(1200, true), "Mate");
+    assert.equal(formatEvalDropLabel(99990, false), "Mate");
+    assert.equal(formatEvalDropLabel(345, false), "-3.45p");
   });
 });

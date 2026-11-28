@@ -11,6 +11,13 @@ export function normalizeFen4(fen: string): string {
   return fen.split(" ").slice(0, 4).join(" ");
 }
 
+export function formatEvalDropLabel(evalDrop: number, isMate?: boolean): string {
+  if (isMate || evalDrop >= 9000) return "Mate";
+  return `-${(Math.min(evalDrop, 1200) / 100).toFixed(2)}p`;
+}
+
+
+
 export function classifyTimeControl(tc: string): Exclude<TimeControlCategory, "all"> | null {
   const m = tc.trim().match(/^(\d+)(?:\+(\d+))?$/);
   if (!m) return null;
