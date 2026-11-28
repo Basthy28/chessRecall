@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <radialGradient id="bgGrad" cx="35%" cy="22%" r="85%">
+      <stop offset="0%" stop-color="#28241d"/>
+      <stop offset="58%" stop-color="#171512"/>
+      <stop offset="100%" stop-color="#0f0e0c"/>
+    </radialGradient>
+    <linearGradient id="borderGrad" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e5c37a" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#8c6d36" stop-opacity="0.25"/>
+    </linearGradient>
+    <linearGradient id="knightGrad" x1="12" y1="7" x2="36" y2="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f0d28c"/>
+      <stop offset="55%" stop-color="#d4af63"/>
+      <stop offset="100%" stop-color="#b48a3e"/>
+    </linearGradient>
+    <clipPath id="badgeClip">
+      <rect x="16" y="16" width="480" height="480" rx="108" />
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#badgeClip)">
+    <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#bgGrad)"/>
+    <!-- Subtle 2x2 chessboard quadrant texture -->
+    <rect x="256" y="0" width="256" height="256" fill="#ffffff" fill-opacity="0.03"/>
+    <rect x="0" y="256" width="256" height="256" fill="#ffffff" fill-opacity="0.03"/>
+  </g>
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="none" stroke="url(#borderGrad)" stroke-width="8"/>
+
+  <!-- Subtle dark base pedestal shadow -->
+  <ellipse cx="268" cy="404" rx="112" ry="18" fill="#000000" fill-opacity="0.42"/>
+
+  <!-- Centered Chess Recall Knight -->
+  <g transform="translate(88 86) scale(7.55)">
+    <path
+      d="M 22,10 C 32.5,11 38.5,18 38,39 L 15,39 C 15,30 25,32.5 23,18"
+      fill="url(#knightGrad)"
+      stroke="url(#knightGrad)"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <path
+      d="M 24,18 C 24.38,20.91 18.45,25.37 16,27 C 13,29 13.18,31.34 11,31 C 9.958,30.06 12.41,27.96 11,28 C 10,28 11.19,29.23 10,30 C 9,30 5.997,31 6,26 C 6,24 12,14 12,14 C 12,14 13.89,12.1 14,10.5 C 13.27,9.506 13.5,8.5 13.5,7.5 C 14.5,6.5 16.5,10 16.5,10 L 18.5,10 C 18.5,10 19.28,8.008 21,7 C 22,7 22,10 22,10"
+      fill="url(#knightGrad)"
+      stroke="url(#knightGrad)"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <!-- Eye & subtle mane highlight -->
+    <circle cx="9.2" cy="25.2" r="0.85" fill="#141310"/>
+    <path d="M 24,18 C 28,22 31.5,28 32,37" stroke="#141310" stroke-opacity="0.32" stroke-width="1.15" stroke-linecap="round"/>
+  </g>
+</svg>
